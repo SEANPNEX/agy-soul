@@ -1,0 +1,820 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Soul Studio · agy-soul</title>
+    <script src="/preload.js"></script>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="studio-app">
+      <!-- Sticky Top Status Console + Navigation -->
+      <header class="studio-header" id="studio-header">
+        <div class="console-top">
+          <div class="identity-cluster" id="identity-cluster">
+            <div class="dual-avatar" id="header-avatars" aria-hidden="true"></div>
+            <div class="identity-meta">
+              <div class="identity-title-row">
+                <span class="identity-name" id="header-pair-name">加载中…</span>
+                <span class="source-pill" id="header-source-pill">原版</span>
+              </div>
+              <div class="identity-sub" id="header-subline">正在同步当前会话状态</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="token-pill"
+            id="btn-open-preview"
+            title="点击预览完整灵魂包与徽章效果"
+          >
+            <span class="token-dot" id="header-token-dot"></span>
+            <span class="token-text" id="header-token-text">0 tok</span>
+          </button>
+        </div>
+
+        <div class="console-actions">
+          <div class="seg-control seg-compact" role="group" aria-label="扮演模式">
+            <button type="button" class="seg-btn" id="btn-mode-companion" data-mode="companion">
+              伴生
+            </button>
+            <button type="button" class="seg-btn" id="btn-mode-immersive" data-mode="immersive">
+              沉浸
+            </button>
+          </div>
+          <div class="action-group">
+            <button type="button" class="btn-subtle" id="btn-toggle-pause" title="临时暂停或恢复当前会话扮演">
+              <span id="pause-btn-label">⏸ 暂停</span>
+            </button>
+            <button type="button" class="btn-subtle" id="btn-reanchor" title="标记下条消息重新注入完整灵魂包">
+              <span>🔄 巩固灵魂</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="warning-strip" id="warning-strip" hidden></div>
+        <div class="error-strip" id="bootstrap-error-strip" role="alert" hidden>
+          <span class="error-strip-text" id="bootstrap-error-text"></span>
+          <button type="button" class="btn-subtle btn-xs" id="btn-retry-bootstrap">重试</button>
+        </div>
+
+        <nav class="tab-bar" role="tablist" aria-label="Soul Studio 导航">
+          <button
+            type="button"
+            class="tab-btn is-active"
+            role="tab"
+            aria-selected="true"
+            data-tab="stage"
+          >
+            装配
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            data-tab="library"
+          >
+            卡片库
+          </button>
+          <!-- Tab 3: Phase 2 记忆手账 -->
+          <button
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            data-tab="journal"
+            id="tab-btn-journal"
+          >
+            记忆手账
+            <span class="tab-notify-dot" id="journal-tab-dot" hidden aria-label="有待整理回忆"></span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            data-tab="settings"
+          >
+            设置
+          </button>
+        </nav>
+      </header>
+
+      <!-- Main Inner Scroll Region (Viewport Locked) -->
+      <main class="studio-scroll" id="studio-scroll">
+        <!-- Tab 1: 装配 (Stage) -->
+        <section class="tab-panel is-active" id="panel-stage" role="tabpanel" data-panel="stage">
+          <!-- ⭐ Favorites Quick Bar (A5) -->
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title">⭐ 常用搭配</h2>
+              <button type="button" class="btn-link" id="btn-start-add-favorite">
+                ⭐ 收藏当前
+              </button>
+            </div>
+            <div class="inline-form" id="favorite-add-bar" hidden>
+              <input
+                type="text"
+                class="input-control"
+                id="input-favorite-label"
+                placeholder="给这组搭配起个名字（如：写代码搭档）"
+                maxlength="40"
+              />
+              <button type="button" class="btn-primary btn-sm" id="btn-confirm-add-favorite">
+                收藏
+              </button>
+              <button type="button" class="btn-ghost btn-sm" id="btn-cancel-add-favorite">
+                取消
+              </button>
+            </div>
+            <div class="favorites-bar" id="favorites-bar"></div>
+          </div>
+
+          <!-- Scope Selector -->
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title">生效范围</h2>
+              <span class="section-hint" id="scope-context-hint"></span>
+            </div>
+            <div class="seg-control seg-full" role="group" aria-label="绑定作用域" id="scope-selector">
+              <button type="button" class="seg-btn" data-scope="conversation">当前对话</button>
+              <button type="button" class="seg-btn" data-scope="workspace">当前项目</button>
+              <button type="button" class="seg-btn" data-scope="global">全局默认</button>
+            </div>
+            <p class="field-caption" id="scope-caption"></p>
+          </div>
+
+          <!-- Character Cards Grid -->
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title">模型人格卡</h2>
+              <span class="section-hint" id="char-scope-status"></span>
+            </div>
+            <div class="card-grid" id="stage-character-grid"></div>
+          </div>
+
+          <!-- User Cards Grid -->
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title">用户人格卡</h2>
+              <span class="section-hint" id="user-scope-status"></span>
+            </div>
+            <div class="card-grid" id="stage-user-grid"></div>
+          </div>
+
+          <!-- Collapsible Relationship Notes (Character × User Pair) -->
+          <div class="section-block">
+            <details class="collapsible-card" id="pair-details">
+              <summary class="collapsible-summary">
+                <span class="collapsible-title">角色 × 用户关系备注</span>
+                <span class="collapsible-badge" id="pair-summary-badge">未选双卡</span>
+              </summary>
+              <div class="collapsible-body" id="pair-editor-container">
+                <p class="empty-note" id="pair-empty-hint">
+                  同时生效「模型人格卡」与「用户人格卡」后，即可为这对组合撰写专属称呼、认识背景与相处默契。
+                </p>
+                <div id="pair-editor-active" hidden>
+                  <div class="editor-mini-bar">
+                    <span class="mini-label" id="pair-active-label"></span>
+                    <div class="macro-btns">
+                      <button type="button" class="btn-chip" data-insert-target="pair" data-insert-text="{{char}}">
+                        + {{char}}
+                      </button>
+                      <button type="button" class="btn-chip" data-insert-target="pair" data-insert-text="{{user}}">
+                        + {{user}}
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    id="pair-body-input"
+                    class="md-textarea md-textarea-sm"
+                    placeholder="纯自由 Markdown：例如彼此的专属称呼、一起做过的项目、独特相处约定……"
+                    rows="5"
+                  ></textarea>
+                  <div class="editor-footer">
+                    <span class="status-text" id="pair-save-status"></span>
+                    <button type="button" class="btn-primary btn-sm" id="btn-save-pair">
+                      保存关系备注
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- Tab 2: 卡片库 (Library) -->
+        <section class="tab-panel" id="panel-library" role="tabpanel" data-panel="library" hidden>
+          <div class="lib-layout">
+            <div class="lib-sidebar">
+              <div class="library-toolbar">
+                <div class="seg-control seg-compact" role="group" aria-label="卡片类型">
+                  <button type="button" class="seg-btn is-active" data-lib-kind="character">
+                    模型人格卡
+                  </button>
+                  <button type="button" class="seg-btn" data-lib-kind="user">
+                    用户人格卡
+                  </button>
+                </div>
+                <button type="button" class="btn-primary btn-sm" id="btn-lib-new">+ 新建</button>
+              </div>
+
+              <div class="search-row">
+                <input
+                  type="search"
+                  class="input-control"
+                  id="lib-search-input"
+                  placeholder="按名称、标语或标签筛选卡片…"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="lib-list" id="lib-card-list"></div>
+            </div>
+
+            <div class="editor-card" id="lib-editor-card">
+            <div class="editor-head">
+              <div class="editor-id-wrap">
+                <span class="editor-mode-tag" id="editor-kind-tag">模型卡</span>
+                <code class="editor-id-pill" id="editor-id-label">新建卡片</code>
+                <span class="dirty-dot" id="editor-dirty-dot" hidden title="有未保存更改"></span>
+              </div>
+              <div class="editor-actions">
+                <button type="button" class="btn-ghost btn-xs" id="btn-editor-raw-toggle" title="切换原始 .md 文件视图">
+                  源码 .md
+                </button>
+                <button type="button" class="btn-ghost btn-xs" id="btn-editor-clone">克隆</button>
+                <button type="button" class="btn-ghost btn-xs btn-danger-text" id="btn-editor-delete">
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <!-- Inline Delete Confirmation (no native window.confirm) -->
+            <div class="inline-confirm" id="editor-delete-confirm" hidden>
+              <span class="inline-confirm-text" id="editor-delete-confirm-text">确认删除该卡片？</span>
+              <div class="inline-confirm-actions">
+                <button type="button" class="btn-danger btn-xs" id="btn-confirm-delete">
+                  确认删除
+                </button>
+                <button type="button" class="btn-ghost btn-xs" id="btn-cancel-delete">
+                  取消
+                </button>
+              </div>
+            </div>
+
+            <!-- Structured Metadata + Pure Markdown Mode -->
+            <div id="editor-structured-view">
+              <div class="meta-panel">
+                <div class="avatar-row">
+                  <div class="avatar-preview-box" id="editor-avatar-preview"></div>
+                  <div class="avatar-controls">
+                    <div class="avatar-btn-row">
+                      <label class="btn-subtle btn-xs file-btn" for="input-avatar-file" id="label-avatar-upload">
+                        上传头像
+                      </label>
+                      <input
+                        type="file"
+                        id="input-avatar-file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        hidden
+                      />
+                      <button type="button" class="btn-ghost btn-xs" id="btn-clear-avatar" hidden>
+                        移除头像
+                      </button>
+                    </div>
+                    <span class="field-caption" id="avatar-upload-hint">
+                      支持 PNG / JPG / WebP / 无脚本 SVG（≤ 2MB）
+                    </span>
+                  </div>
+                </div>
+
+                <div class="form-grid">
+                  <label class="form-field">
+                    <span class="field-label">名称</span>
+                    <input
+                      type="text"
+                      class="input-control"
+                      id="field-card-name"
+                      placeholder="例如：露娜"
+                      maxlength="60"
+                    />
+                  </label>
+                  <label class="form-field" id="field-default-mode-wrap">
+                    <span class="field-label">默认模式</span>
+                    <select class="input-control" id="field-card-default-mode">
+                      <option value="companion">伴生工作（companion）</option>
+                      <option value="immersive">沉浸扮演（immersive）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label class="form-field">
+                  <span class="field-label">一句话标语</span>
+                  <input
+                    type="text"
+                    class="input-control"
+                    id="field-card-tagline"
+                    placeholder="简短勾勒角色气质或用户特点"
+                    maxlength="140"
+                  />
+                </label>
+
+                <label class="form-field" id="field-anchor-wrap">
+                  <span class="field-label">轻锚点（可选 1 行，周期巩固时优先使用）</span>
+                  <input
+                    type="text"
+                    class="input-control"
+                    id="field-card-anchor"
+                    placeholder="例如：露娜：干脆带点俏皮吐槽的架构师，称呼 {{user}} 为搭档"
+                    maxlength="240"
+                  />
+                </label>
+
+                <label class="form-field">
+                  <span class="field-label">标签（逗号分隔）</span>
+                  <input
+                    type="text"
+                    class="input-control"
+                    id="field-card-tags"
+                    placeholder="coding, companion"
+                    maxlength="120"
+                  />
+                </label>
+              </div>
+
+              <div class="md-editor-wrap">
+                <div class="editor-mini-bar">
+                  <div class="macro-btns">
+                    <button type="button" class="btn-chip" data-insert-target="card" data-insert-text="{{char}}">
+                      + {{char}}
+                    </button>
+                    <button type="button" class="btn-chip" data-insert-target="card" data-insert-text="{{user}}">
+                      + {{user}}
+                    </button>
+                    <button type="button" class="btn-chip btn-chip-accent" id="btn-insert-skeleton" hidden>
+                      ✨ 插入写作灵感骨架
+                    </button>
+                  </div>
+                  <span class="mini-metric" id="editor-body-metric">0 字 · ~0 tok</span>
+                </div>
+                <textarea
+                  id="field-card-body"
+                  class="md-textarea"
+                  placeholder="正文完全自由 Markdown，没有任何模板限制——用你最顺手的方式描述 TA 的性格、说话风格、背景故事或相处偏好……"
+                  rows="11"
+                ></textarea>
+              </div>
+            </div>
+
+            <!-- Raw .md Frontmatter + Markdown View -->
+            <div id="editor-raw-view" hidden>
+              <div class="editor-mini-bar">
+                <span class="mini-label">完整 .md 源码（含 YAML Frontmatter；保存时仍保持不可变 id）</span>
+                <span class="mini-metric" id="editor-raw-metric">0 字</span>
+              </div>
+              <textarea
+                id="field-card-raw"
+                class="md-textarea md-textarea-raw"
+                rows="16"
+                spellcheck="false"
+              ></textarea>
+            </div>
+
+            <div class="editor-footer">
+              <span class="status-text" id="editor-save-status">支持 Ctrl/Cmd + S 快捷保存</span>
+              <button type="button" class="btn-primary" id="btn-save-card">保存卡片</button>
+            </div>
+          </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: 记忆手账 (Journal · Phase 2) -->
+        <section class="tab-panel" id="panel-journal" role="tabpanel" data-panel="journal" hidden>
+          <!-- Friendly Reflection Banner (visible when Stop hook marks pendingReflection) -->
+          <div class="reflection-banner" id="journal-reflection-banner" hidden>
+            <div class="reflection-banner-text">
+              <div class="reflection-banner-title">💭 已积累多轮互动，适合整理一笔新回忆</div>
+              <div class="reflection-banner-desc">
+                可在对话中让角色用第一人称记下近况，或直接在本手账中手动记录与整理。
+              </div>
+            </div>
+            <div class="reflection-banner-actions">
+              <button type="button" class="btn-primary btn-xs" id="btn-copy-reflection-prompt">
+                复制整理指令
+              </button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-dismiss-reflection">
+                稍后再说
+              </button>
+            </div>
+          </div>
+
+          <!-- Compact Target Pair / User Context Bar -->
+          <div class="mem-context-card">
+            <div class="mem-context-head">
+              <span class="section-title">手账视角</span>
+              <button type="button" class="btn-link" id="btn-mem-follow-active" hidden>
+                ↩ 跟随当前对话
+              </button>
+            </div>
+            <div class="mem-selector-row">
+              <select class="input-control mem-select" id="mem-select-char" aria-label="选择模型人格卡"></select>
+              <span class="mem-cross" aria-hidden="true">×</span>
+              <select class="input-control mem-select" id="mem-select-user" aria-label="选择用户人格卡"></select>
+            </div>
+            <div class="mem-stats-line" id="mem-stats-line">正在读取灵魂记忆…</div>
+          </div>
+
+          <!-- Three Clean Subviews -->
+          <div class="seg-control seg-full" role="group" aria-label="记忆手账视图" id="journal-subview-bar">
+            <button type="button" class="seg-btn is-active" data-mem-subview="journal">
+              第一人称日记
+            </button>
+            <button type="button" class="seg-btn" data-mem-subview="core">
+              核心印象
+            </button>
+            <button type="button" class="seg-btn" data-mem-subview="shared">
+              用户基础事实
+            </button>
+          </div>
+
+          <!-- Subview C: Role First-Person Journal -->
+          <div class="mem-subview" id="mem-view-journal">
+            <div class="fav-empty" id="mem-journal-empty-pair" hidden>
+              请同时选择「模型人格卡」与「用户人格卡」，即可翻阅或撰写该组合专属的角色第一人称日记本。
+            </div>
+            <div id="mem-journal-active" class="mem-stack">
+              <div class="section-head">
+                <span class="section-hint" id="mem-journal-count-label">共 0 条日记</span>
+                <button type="button" class="btn-primary btn-xs" id="btn-journal-new-toggle">
+                  + 写一条日记
+                </button>
+              </div>
+
+              <!-- Inline New Journal Composer -->
+              <div class="editor-card" id="journal-add-form" hidden>
+                <div class="editor-mini-bar">
+                  <span class="mini-label">以角色第一人称记录这一刻的相处瞬间或约定</span>
+                </div>
+                <textarea
+                  id="journal-add-content"
+                  class="md-textarea md-textarea-sm"
+                  placeholder="例如：今天和搭档一起攻克了一个顽固的并发竞态，ta 嘴上说着随便写写，其实连边界条件都收得极干净……"
+                  rows="4"
+                ></textarea>
+                <div class="journal-meta-grid">
+                  <label class="form-field">
+                    <span class="field-label">日期</span>
+                    <input type="date" class="input-control" id="journal-add-date" />
+                  </label>
+                  <label class="form-field">
+                    <span class="field-label">标签（逗号分隔）</span>
+                    <input
+                      type="text"
+                      class="input-control"
+                      id="journal-add-tags"
+                      placeholder="例如：设计, 约定"
+                      maxlength="120"
+                    />
+                  </label>
+                </div>
+                <div class="editor-footer">
+                  <label class="inline-check">
+                    <input type="checkbox" id="journal-add-pinned" />
+                    <span>📌 置顶（每次完整注入优先载入）</span>
+                  </label>
+                  <div class="inline-confirm-actions">
+                    <button type="button" class="btn-ghost btn-xs" id="btn-journal-add-cancel">
+                      取消
+                    </button>
+                    <button type="button" class="btn-primary btn-xs" id="btn-journal-add-save">
+                      保存日记
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tag Filter Pills -->
+              <div class="tag-filter-bar" id="journal-tag-bar"></div>
+
+              <!-- Chronological Entry List -->
+              <div class="journal-entry-list" id="journal-entry-list"></div>
+            </div>
+          </div>
+
+          <!-- Subview B: Pair Core Impressions -->
+          <div class="mem-subview" id="mem-view-core" hidden>
+            <div class="fav-empty" id="mem-core-empty-pair" hidden>
+              请同时选择「模型人格卡」与「用户人格卡」，即可编辑这对组合隔离保存的羁绊核心印象。
+            </div>
+            <div id="mem-core-active" class="editor-card">
+              <div class="editor-mini-bar">
+                <span class="mini-label" id="mem-core-pair-label">角色对用户的核心印象（建议 ≤ 1000 字）</span>
+                <span class="mini-metric" id="mem-core-metric">0 字</span>
+              </div>
+              <textarea
+                id="mem-core-input"
+                class="md-textarea"
+                placeholder="自由 Markdown：角色视角下对用户的长期印象、重要约定、共同项目与关系演进……"
+                rows="10"
+              ></textarea>
+              <div class="editor-footer">
+                <span class="status-text" id="mem-core-status">按角色 × 用户严格隔离保存</span>
+                <button type="button" class="btn-primary btn-sm" id="btn-mem-core-save">
+                  保存核心印象
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Subview A: Shared User Basic Facts -->
+          <div class="mem-subview" id="mem-view-shared" hidden>
+            <div class="fav-empty" id="mem-shared-empty-user" hidden>
+              请先选择一张「用户人格卡」，即可查看或编辑跨角色共享的用户基础事实档案。
+            </div>
+            <div id="mem-shared-active" class="editor-card">
+              <div class="editor-mini-bar">
+                <span class="mini-label" id="mem-shared-user-label">跨角色共享基础事实（建议 ≤ 800 字）</span>
+                <span class="mini-metric" id="mem-shared-metric">0 字</span>
+              </div>
+              <textarea
+                id="mem-shared-input"
+                class="md-textarea"
+                placeholder="自由 Markdown：你的客观身份、常用技术栈、作息习惯、长期偏好与雷区——切换任何角色都无需反复自我介绍。"
+                rows="10"
+              ></textarea>
+              <div class="editor-footer">
+                <span class="status-text" id="mem-shared-status">所有角色共享同一份用户基础事实</span>
+                <button type="button" class="btn-primary btn-sm" id="btn-mem-shared-save">
+                  保存基础事实
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: 设置 (Settings) -->
+        <section class="tab-panel" id="panel-settings" role="tabpanel" data-panel="settings" hidden>
+          <div class="settings-list">
+            <div class="setting-card">
+              <div class="setting-row-col">
+                <div class="setting-info">
+                  <div class="setting-title">聊天区徽章样式</div>
+                  <div class="setting-desc">控制注入系统消息在聊天画布中的提示展示方式</div>
+                </div>
+                <div class="seg-control seg-full" role="group" aria-label="聊天区徽章样式">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-badge-style="inline_badge"
+                    id="btn-badge-inline"
+                  >
+                    行内轻徽章
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-badge-style="native_collapsible"
+                    id="btn-badge-native"
+                  >
+                    原生折叠块
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Composer Status Bar Pill (Option B) -->
+            <div class="setting-card" id="setting-composer-pill-card">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">对话框状态栏胶囊</div>
+                  <div class="setting-desc">在对话框底部状态栏显示当前人格卡与快捷切换</div>
+                </div>
+                <input type="checkbox" class="toggle-input" id="setting-composer-pill" />
+              </label>
+              <div class="setting-subrow pill-status-row" id="pill-status-row">
+                <div class="pill-status-meta">
+                  <span class="pill-status-badge" id="pill-status-badge" data-state="standby">待机（未检测到 CDP）</span>
+                  <span class="setting-desc pill-status-detail" id="pill-status-detail" hidden></span>
+                </div>
+                <button type="button" class="btn-subtle btn-xs" id="btn-pill-reattach">
+                  重新连接
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-card">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">/compact 后自动重注灵魂</div>
+                  <div class="setting-desc">检测到上下文压缩 Checkpoint 后自动补注完整灵魂包</div>
+                </div>
+                <input type="checkbox" class="toggle-input" id="setting-reinject-compact" />
+              </label>
+            </div>
+
+            <div class="setting-card">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">周期轻锚点轮次</div>
+                  <div class="setting-desc">每 N 个用户回合补注 1 行轻量锚点（0 = 关闭，保护 KV Cache）</div>
+                </div>
+                <input
+                  type="number"
+                  class="input-control input-num"
+                  id="setting-periodic-anchor"
+                  min="0"
+                  max="99"
+                  step="1"
+                />
+              </div>
+            </div>
+
+            <div class="setting-card">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">时间与久别重逢感知</div>
+                  <div class="setting-desc">完整注入附带本地时间，长静默归来附带 1 行自然重逢低语</div>
+                </div>
+                <input type="checkbox" class="toggle-input" id="setting-temporal-awareness" />
+              </label>
+              <div class="setting-subrow" id="setting-reunion-row">
+                <span class="setting-sublabel">静默重逢阈值（分钟）</span>
+                <input
+                  type="number"
+                  class="input-control input-num"
+                  id="setting-reunion-gap"
+                  min="1"
+                  max="10080"
+                  step="10"
+                />
+              </div>
+            </div>
+
+            <div class="setting-card">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">允许全局人格作用于子代理</div>
+                  <div class="setting-desc">
+                    默认关闭（防误染保护）：避免 /swarm 等后台工程子代理被全局人格意外接管
+                  </div>
+                </div>
+                <input type="checkbox" class="toggle-input" id="setting-apply-subagents" />
+              </label>
+            </div>
+
+            <div class="setting-card">
+              <div class="setting-row-col">
+                <div class="setting-info">
+                  <div class="setting-title">统一数据目录</div>
+                  <div class="setting-desc">
+                    所有纯 Markdown 卡片、关系备注、头像与配置均存放于此，卸载代码不删数据
+                  </div>
+                </div>
+                <div class="path-copy-row">
+                  <code class="path-box" id="setting-data-dir">—</code>
+                  <button type="button" class="btn-subtle btn-xs" id="btn-copy-datadir">
+                    复制路径
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Phase 2 Soul Memory Preferences -->
+            <div class="setting-card" id="phase2-memory-slot">
+              <label class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-title">启用灵魂记忆与第一人称日记</div>
+                  <div class="setting-desc">
+                    完整注入时按硬预算载入用户基础事实、核心印象及角色置顶/近期日记
+                  </div>
+                </div>
+                <input type="checkbox" class="toggle-input" id="setting-memory-enabled" />
+              </label>
+
+              <div class="setting-sublist" id="setting-memory-subcontrols">
+                <div class="setting-subrow">
+                  <span class="setting-sublabel">记忆注入字符上限（硬预算）</span>
+                  <input
+                    type="number"
+                    class="input-control input-num"
+                    id="setting-memory-max-chars"
+                    min="200"
+                    max="12000"
+                    step="200"
+                  />
+                </div>
+
+                <div class="setting-subrow">
+                  <span class="setting-sublabel">默认载入最近日记条数</span>
+                  <input
+                    type="number"
+                    class="input-control input-num"
+                    id="setting-memory-recent-count"
+                    min="0"
+                    max="30"
+                    step="1"
+                  />
+                </div>
+
+                <label class="setting-subrow">
+                  <span class="setting-sublabel">稳态对话关键词闪回旧日记（每条最多 1 次）</span>
+                  <input type="checkbox" class="toggle-input" id="setting-memory-flashback" />
+                </label>
+
+                <div class="setting-subrow">
+                  <span class="setting-sublabel">沉淀回忆提醒轮次阈值</span>
+                  <input
+                    type="number"
+                    class="input-control input-num"
+                    id="setting-reflection-turns"
+                    min="1"
+                    max="100"
+                    step="1"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Live Soul Package Preview Modal -->
+      <div class="modal-backdrop" id="preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="preview-modal-title">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <div>
+              <h3 class="modal-title" id="preview-modal-title">完整灵魂包预览</h3>
+              <div class="modal-sub" id="preview-modal-metrics">0 字 · ~0 tokens</div>
+            </div>
+            <button type="button" class="btn-ghost btn-xs" id="btn-close-preview" aria-label="关闭预览">
+              ✕
+            </button>
+          </div>
+          <div class="modal-body">
+            <div class="preview-badge-box">
+              <div class="preview-label">聊天区徽章预览（metadata.user_markdown）</div>
+              <div class="preview-badge-line" id="preview-badge-text">—</div>
+            </div>
+            <div class="preview-prompt-box">
+              <div class="preview-label">注入系统提示词（systemMessage）</div>
+              <pre class="preview-pre" id="preview-prompt-text">当前处于无卡原版或暂停状态，不会注入系统提示词。</pre>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn-subtle btn-sm" id="btn-copy-preview">
+              复制完整提示词
+            </button>
+            <button type="button" class="btn-primary btn-sm" id="btn-done-preview">关闭</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Non-blocking Toast -->
+      <div class="toast" id="studio-toast" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <script id="studio-app-script" src="/app.mjs"></script>
+    <script>
+      (function () {
+        function showBootFallback(reason) {
+          if (window.__AGY_SOUL_STUDIO_BOOTED__) return;
+          var nameEl = document.getElementById('header-pair-name');
+          var pillEl = document.getElementById('header-source-pill');
+          var subEl = document.getElementById('header-subline');
+          var stripEl = document.getElementById('bootstrap-error-strip');
+          var textEl = document.getElementById('bootstrap-error-text');
+          var retryBtn = document.getElementById('btn-retry-bootstrap');
+          if (nameEl) nameEl.textContent = '界面初始化异常';
+          if (pillEl) {
+            pillEl.textContent = '未就绪';
+            pillEl.classList.add('is-paused');
+          }
+          if (subEl) subEl.textContent = reason;
+          if (textEl) textEl.textContent = reason;
+          if (stripEl) stripEl.hidden = false;
+          if (retryBtn && !retryBtn.dataset.fallbackBound) {
+            retryBtn.dataset.fallbackBound = '1';
+            retryBtn.addEventListener('click', function () {
+              window.location.reload();
+            });
+          }
+        }
+        var appScript = document.getElementById('studio-app-script');
+        if (appScript) {
+          appScript.addEventListener('error', function () {
+            showBootFallback('前端脚本加载失败，请点击重试或重新打开 Soul Studio');
+          });
+        }
+        if (!window.__AGY_SOUL_STUDIO_BOOTED__) {
+          setTimeout(function () {
+            if (!window.__AGY_SOUL_STUDIO_BOOTED__) {
+              showBootFallback('前端脚本未能完成启动，请点击重试或重新打开 Soul Studio');
+            }
+          }, 2000);
+        }
+      })();
+    </script>
+  </body>
+</html>

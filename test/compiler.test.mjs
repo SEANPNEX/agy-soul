@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  applyMacros,
+  classifyTokenBudget,
+  compileAnchorPrompt,
+  compileBadgeMarkdown,
+  compileClearPrompt,
+  compileFullPrompt,
+  compileReunionPrompt,
+  estimateTokens,
+} from '../core/compiler.mjs';
+import { getDictionary, t } from '../core/i18n.mjs';
+
+const SAMPLE_COMPANION_RESOLVED = {
+  active: true,
+  paused: false,
+  mode: 'companion',
+  character: {
+    id: 'luna-architect',
+    name: '露娜',
+    tagline: '搭档 {{user}} 的资深架构师',
+    anchor: '露娜：干脆俏皮的架构师，称呼 {{user}} 为搭档。',
+    body: '我是{{char}}，很高兴和{{user}}一起写代码。',
+  },
+  user: {
+    id: 'traveler',
+    name: '旅人',
+    tagline: '偏爱简洁设计的创造者',
+    body: '{{user}}喜欢零废话沟通。',
+  },
+  pair: {
+    characterId: 'luna-architect',
+    userId: 'traveler',
+    body: '{{char}}和{{user}}熬夜搭过 agy-soul。',
+  },
+};
+
+describe('core/compiler & core/i18n', () => {
+  it('expands {{char}} and {{user}} macros safely with defaults and $ escaping', () => {
+    assert.equal(
+      applyMacros('Hi {{user}}, I am {{char}} ({{ CHAR }} / {{ User }})', { charName: '露娜', userName: '旅人' }),
+      'Hi 旅人, I am 露娜 (露娜 / 旅人)',
+    );
+    assert.equal(applyMacros('{{char}} -> {{user}}'), '助手 -> 你');
+    // Immune to regex `$&` / `$$` replacement traps
+    assert.equal(applyMacros('Hello {{char}} & {{user}}', { charName: '$&$$1', userName: '$`' }), 'Hello $&$$1 & $`');
+  });
+
+  it('estimates tokens and classifies green/yellow/orange budget tiers accurately', () => {
+    assert.equal(estimateTokens(''), 0);
+    // 10 CJK chars -> Math.ceil(10 * 0.65) = 7
+    assert.equal(estimateTokens('一二三四五六七八九十'), 7);
+    // 38 ASCII chars -> Math.ceil(38 / 3.8) = 10
+    assert.equal(estimateTokens('a'.repeat(38)), 10);
+
+    assert.equal(classifyTokenBudget(0), 'green');
+    assert.equal(classifyTokenBudget(1499), 'green');
+    assert.equal(classifyTokenBudget(1500), 'yellow');
+    assert.equal(classifyTokenBudget(3500), 'yellow');
+    assert.equal(classifyTokenBudget(3501), 'orange');
+  });
+
+  it('compiles companion full prompt with Artifact Purity Shield (A1), macros, pair, memory slot, and context_time', () => {
+    assert.equal(compileFullPrompt({ active: false }), '');
+
+    const prompt = compileFullPrompt(SAMPLE_COMPANION_RESOLVED, {
+      now: new Date(2026, 10, 29, 1, 35),
+      temporalAwareness: true,
+      memoryBlock: '记住搭档喜欢零依赖架构。',
+    });
+
+    assert.ok(prompt.includes('<agy_soul mode="companion">'));
+    assert.ok(prompt.includes('Artifact Purity Shield'));
+    assert.ok(prompt.includes('Git Commit'));
+    assert.ok(prompt.includes('我是露娜，很高兴和旅人一起写代码。'));
+    assert.ok(prompt.includes('旅人喜欢零废话沟通。'));
+    assert.ok(prompt.includes('露娜和旅人熬夜搭过 agy-soul。'));
+    assert.equal(prompt.includes('{{char}}'), false);
+    assert.equal(prompt.includes('{{user}}'), false);
+    assert.ok(prompt.includes('<soul_memory>\n记住搭档喜欢零依赖架构。\n</soul_memory>'));
+    assert.ok(prompt.includes('<context_time>当前本地时间：周日 01:35（深夜）'));
+
+    // Without temporalAwareness -> no <context_time>
+    const noTime = compileFullPrompt(SAMPLE_COMPANION_RESOLVED, { temporalAwareness: false });
+    assert.equal(noTime.includes('<context_time>'), false);
+
+    // Pre-tagged <soul_memory> block is not double-wrapped
+    const preWrapped = compileFullPrompt(SAMPLE_COMPANION_RESOLVED, {
+      temporalAwareness: false,
+      memoryBlock: '<soul_memory version="2">inner</soul_memory>',
+    });
+    assert.equal(preWrapped.match(/<soul_memory/g).length, 1);
+  });
+
+  it('compiles immersive mode prompt with deep roleplay framing', () => {
+    const immersive = {
+      ...SAMPLE_COMPANION_RESOLVED,
+      mode: 'immersive',
+    };
+    const prompt = compileFullPrompt(immersive, { temporalAwareness: false });
+    assert.ok(prompt.includes('<agy_soul mode="immersive">'));
+    assert.ok(prompt.includes('沉浸扮演模式'));
+    assert.equal(prompt.includes('Artifact Purity Shield'), false);
+
+    // User-only persona (no character card) compiles cleanly in companion mode
+    const userOnly = {
+      active: true,
+      paused: false,
+      mode: 'companion',
+      character: null,
+      user: SAMPLE_COMPANION_RESOLVED.user,
+      pair: null,
+    };
+    const userOnlyPrompt = compileFullPrompt(userOnly, { temporalAwareness: false });
+    assert.ok(userOnlyPrompt.includes('<agy_soul mode="companion">'));
+    assert.ok(userOnlyPrompt.includes('<user_persona name="旅人">'));
+    assert.equal(userOnlyPrompt.includes('<character_persona'), false);
+    assert.ok(compileAnchorPrompt(userOnly).includes('用户画像：旅人'));
+  });
+
+  it('compiles clear, anchor (with 260-char cap and fallback), and reunion prompts', () => {
+    const clear = compileClearPrompt({ characterId: 'luna-architect' });
+    assert.ok(clear.includes('<agy_soul_clear>'));
+    assert.ok(clear.includes('原版助手'));
+
+    // Preferred card.anchor with macro expansion + optional reunion whisper
+    const whisper = compileReunionPrompt({
+      now: new Date(2026, 10, 29, 15, 0),
+      lastInteractionAt: new Date(2026, 10, 29, 10, 0),
+    });
+    assert.ok(whisper.includes('<context_time>'));
+
+    const anchor1 = compileAnchorPrompt(SAMPLE_COMPANION_RESOLVED, { reunionWhisper: whisper });
+    assert.ok(anchor1.includes('露娜：干脆俏皮的架构师，称呼 旅人 为搭档。'));
+    assert.ok(anchor1.includes(whisper));
+
+    // Fallback when card.anchor is empty + strict 260-char cap
+    const longResolved = {
+      active: true,
+      mode: 'companion',
+      character: {
+        id: 'verbose',
+        name: '长篇角色',
+        tagline: '副标题'.repeat(20),
+        anchor: '',
+        body: '正文内容'.repeat(200),
+      },
+      user: null,
+    };
+    const anchor2 = compileAnchorPrompt(longResolved);
+    const innerMatch = /<agy_soul_anchor>请自然保持人格基调：([\s\S]*)<\/agy_soul_anchor>/.exec(anchor2);
+    assert.ok(innerMatch);
+    assert.ok(innerMatch[1].length <= 260, `Expected <= 260 chars, got ${innerMatch[1].length}`);
+    assert.ok(innerMatch[1].endsWith('…'));
+
+    // Non-reunion returns ''
+    assert.equal(
+      compileReunionPrompt({
+        now: new Date(2026, 10, 29, 10, 30),
+        lastInteractionAt: new Date(2026, 10, 29, 10, 0),
+      }),
+      '',
+    );
+  });
+
+  it('compiles user_markdown badges for all 5 types and resolves i18n keys', () => {
+    assert.ok(
+      compileBadgeMarkdown({ type: 'full', resolved: SAMPLE_COMPANION_RESOLVED, reason: 'init' }).includes(
+        '露娜 × 旅人（伴生）· 已激活',
+      ),
+    );
+    assert.ok(
+      compileBadgeMarkdown({
+        type: 'full',
+        resolved: SAMPLE_COMPANION_RESOLVED,
+        reason: 'compact',
+        extra: { memoryIncluded: true },
+      }).includes('压缩后已重注 · 含灵魂记忆'),
+    );
+    assert.ok(
+      compileBadgeMarkdown({ type: 'full', resolved: SAMPLE_COMPANION_RESOLVED, reason: 'reanchor' }).includes(
+        '已巩固灵魂',
+      ),
+    );
+    assert.ok(compileBadgeMarkdown({ type: 'clear', reason: 'paused' }).includes('已暂停扮演'));
+    assert.ok(compileBadgeMarkdown({ type: 'clear' }).includes('已切换为原版助手'));
+    assert.ok(
+      compileBadgeMarkdown({ type: 'anchor', resolved: SAMPLE_COMPANION_RESOLVED, extra: { withReunion: true } }).includes(
+        '已补注轻锚点 · 久别重逢',
+      ),
+    );
+    assert.ok(
+      compileBadgeMarkdown({ type: 'reunion', resolved: SAMPLE_COMPANION_RESOLVED, extra: { gapLabel: '约 5 小时' } }).includes(
+        '久别重逢（约 5 小时）',
+      ),
+    );
+    assert.ok(
+      compileBadgeMarkdown({ type: 'flashback', resolved: SAMPLE_COMPANION_RESOLVED, extra: { count: 2 } }).includes(
+        '闪回一段旧回忆（2 条）',
+      ),
+    );
+
+    assert.equal(t('mode.companion'), '伴生');
+    assert.equal(t('unknown.key'), 'unknown.key');
+    assert.ok(getDictionary('zh-CN')['app.brand'] === 'agy-soul');
+    assert.ok(getDictionary('en-US')['app.brand'] === 'agy-soul'); // graceful fallback
+  });
+});

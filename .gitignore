@@ -1,0 +1,16 @@
+# OS generated
+.DS_Store
+Thumbs.db
+
+# Dependencies & logs
+node_modules/
+*.log
+*.tmp
+
+# Archives & environment
+*.tar.gz
+.env
+
+# Editors & IDEs
+.vscode/
+.idea/
