@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1026,3 +1027,382 @@ test('applyUpdate preserves scoped plugin identity and rewrites SKILL links on s
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// 5. Windows Lock-Safe In-Place Sync, Retired File Sweep & Crash Recovery
+// ============================================================================
+
+test('applyUpdate updates sidecars/soul_studio in-place without renaming/removing directories or polluting plugins/', async () => {
+  const tmp = makeTempDir('agy-soul-win-inplace-');
+  try {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const pluginRoot = path.join(pluginsDir, 'agy-soul');
+    const dataDir = path.join(tmp, 'user-data');
+    const buildParent = path.join(tmp, 'release-build');
+    const releaseTree = path.join(buildParent, 'agy-soul-0.2.2');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', extraMarker: 'old' });
+    const studioDir = path.join(pluginRoot, 'sidecars', 'soul_studio');
+    fs.mkdirSync(path.join(studioDir, 'web'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'main.mjs'), '// v0.2.0 main\n', 'utf8');
+    fs.writeFileSync(path.join(studioDir, 'stale-old.mjs'), '// remove me\n', 'utf8');
+    fs.writeFileSync(path.join(studioDir, 'web', 'index.html'), '<h1>0.2.0</h1>', 'utf8');
+    // Non-runtime host/market receipt file should remain untouched
+    fs.writeFileSync(path.join(pluginRoot, '.agy-market-receipt.json'), '{"id":"agy-soul"}\n', 'utf8');
+
+    const sidecarsInoBefore = fs.statSync(path.join(pluginRoot, 'sidecars')).ino;
+    const studioInoBefore = fs.statSync(studioDir).ino;
+
+    createFakePluginTree(releaseTree, { version: '0.2.2', extraMarker: 'new' });
+    const releaseStudioDir = path.join(releaseTree, 'sidecars', 'soul_studio');
+    fs.mkdirSync(path.join(releaseStudioDir, 'web'), { recursive: true });
+    fs.writeFileSync(path.join(releaseStudioDir, 'main.mjs'), '// v0.2.2 main\n', 'utf8');
+    fs.writeFileSync(path.join(releaseStudioDir, 'web', 'index.html'), '<h1>0.2.2</h1>', 'utf8');
+    const tarballBuf = createTarGzBuffer(buildParent, 'agy-soul-0.2.2');
+
+    const updater = createUpdater({
+      pluginRoot,
+      dataDir,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return mockJsonResponse({
+            tag_name: 'v0.2.2',
+            tarball_url: 'https://api.github.com/repos/SparkBubble/agy-soul/tarball/v0.2.2',
+          });
+        }
+        return mockBinaryResponse(tarballBuf);
+      },
+    });
+
+    const res = await updater.applyUpdate();
+    assert.equal(res.ok, true);
+    assert.equal(res.toVersion, '0.2.2');
+    assert.deepEqual(res.retiredFiles, []);
+
+    // Directory handles (inodes) for sidecars/ and sidecars/soul_studio/ MUST stay identical
+    assert.equal(fs.statSync(path.join(pluginRoot, 'sidecars')).ino, sidecarsInoBefore);
+    assert.equal(fs.statSync(studioDir).ino, studioInoBefore);
+
+    // Updated files landed, stale files removed, non-runtime receipt preserved
+    assert.equal(fs.readFileSync(path.join(studioDir, 'main.mjs'), 'utf8'), '// v0.2.2 main\n');
+    assert.equal(fs.readFileSync(path.join(studioDir, 'web', 'index.html'), 'utf8'), '<h1>0.2.2</h1>');
+    assert.equal(fs.existsSync(path.join(studioDir, 'stale-old.mjs')), false);
+    assert.equal(fs.readFileSync(path.join(pluginRoot, '.agy-market-receipt.json'), 'utf8'), '{"id":"agy-soul"}\n');
+
+    // pluginsDir must NEVER contain leftover .agy-soul.update-* temp directories
+    assert.deepEqual(fs.readdirSync(pluginsDir), ['agy-soul']);
+    assert.equal(fs.existsSync(path.join(dataDir, 'updates', 'pending-journal.json')), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('applyUpdate retires locked EBUSY/EPERM files to .old.<ts> and sweeps them on next boot', async () => {
+  const tmp = makeTempDir('agy-soul-win-retire-');
+  try {
+    const pluginRoot = path.join(tmp, 'plugins', 'agy-soul');
+    const dataDir = path.join(tmp, 'user-data');
+    const buildParent = path.join(tmp, 'release-build');
+    const releaseTree = path.join(buildParent, 'agy-soul-0.2.2');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', extraMarker: 'v0.2.0' });
+    const studioDir = path.join(pluginRoot, 'sidecars', 'soul_studio');
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'main.mjs'), '// locked old main\n', 'utf8');
+
+    createFakePluginTree(releaseTree, { version: '0.2.2', extraMarker: 'v0.2.2' });
+    fs.mkdirSync(path.join(releaseTree, 'sidecars', 'soul_studio'), { recursive: true });
+    fs.writeFileSync(path.join(releaseTree, 'sidecars', 'soul_studio', 'main.mjs'), '// fresh new main\n', 'utf8');
+    const tarballBuf = createTarGzBuffer(buildParent, 'agy-soul-0.2.2');
+
+    const updater = createUpdater({
+      pluginRoot,
+      dataDir,
+      nowFn: () => 1_796_200_000_000,
+      _writeOverride: (srcFile, dstFile, rel) => {
+        if (rel === 'sidecars/soul_studio/main.mjs' || rel === 'plugin.json') {
+          const err = new Error(`Simulated Windows lock on ${rel}`);
+          err.code = rel === 'plugin.json' ? 'EPERM' : 'EBUSY';
+          throw err;
+        }
+        fs.copyFileSync(srcFile, dstFile);
+      },
+      fetchImpl: async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return mockJsonResponse({
+            tag_name: 'v0.2.2',
+            tarball_url: 'https://api.github.com/repos/SparkBubble/agy-soul/tarball/v0.2.2',
+          });
+        }
+        return mockBinaryResponse(tarballBuf);
+      },
+    });
+
+    const res = await updater.applyUpdate();
+    assert.equal(res.ok, true);
+    assert.equal(res.toVersion, '0.2.2');
+    assert.equal(res.retiredFiles.length, 2);
+    assert.equal(fs.readFileSync(path.join(studioDir, 'main.mjs'), 'utf8'), '// fresh new main\n');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.2');
+
+    for (const retiredPath of res.retiredFiles) {
+      assert.equal(fs.existsSync(retiredPath), true, `Retired file should exist until boot sweep: ${retiredPath}`);
+    }
+
+    // Simulated post-restart boot sweep cleans up all retired *.old.<ts> files
+    const recovery = updater.recoverPendingUpdate();
+    assert.equal(recovery.recovered, false);
+    assert.equal(recovery.action, 'none');
+    assert.equal(recovery.swept.removed, 2);
+    assert.equal(recovery.swept.remaining, 0);
+    for (const retiredPath of res.retiredFiles) {
+      assert.equal(fs.existsSync(retiredPath), false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('applyUpdate lock-safe rollback restores sidecars/soul_studio in-place without deleting directory handles', async () => {
+  const tmp = makeTempDir('agy-soul-win-rollback-');
+  try {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const pluginRoot = path.join(pluginsDir, 'agy-soul');
+    const dataDir = path.join(tmp, 'user-data');
+    const buildParent = path.join(tmp, 'release-build');
+    const releaseTree = path.join(buildParent, 'agy-soul-0.2.2');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', extraMarker: 'orig' });
+    const studioDir = path.join(pluginRoot, 'sidecars', 'soul_studio');
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'main.mjs'), '// original main\n', 'utf8');
+    fs.writeFileSync(path.join(studioDir, 'sidecar.json'), '{"command":"node"}\n', 'utf8');
+
+    const studioInoBefore = fs.statSync(studioDir).ino;
+
+    createFakePluginTree(releaseTree, { version: '0.2.2', extraMarker: 'new' });
+    const releaseStudioDir = path.join(releaseTree, 'sidecars', 'soul_studio');
+    fs.mkdirSync(releaseStudioDir, { recursive: true });
+    fs.writeFileSync(path.join(releaseStudioDir, 'a-new-file.mjs'), '// added before crash\n', 'utf8');
+    fs.writeFileSync(path.join(releaseStudioDir, 'main.mjs'), '// broken v0.2.2 main\n', 'utf8');
+    fs.writeFileSync(path.join(releaseStudioDir, 'z-fail.mjs'), '// triggers failure\n', 'utf8');
+    const tarballBuf = createTarGzBuffer(buildParent, 'agy-soul-0.2.2');
+
+    const updater = createUpdater({
+      pluginRoot,
+      dataDir,
+      _writeOverride: (srcFile, dstFile, rel) => {
+        if (rel === 'sidecars/soul_studio/z-fail.mjs') {
+          const err = new Error('Simulated disk full inside sidecars/soul_studio');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        fs.copyFileSync(srcFile, dstFile);
+      },
+      fetchImpl: async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return mockJsonResponse({
+            tag_name: 'v0.2.2',
+            tarball_url: 'https://api.github.com/repos/SparkBubble/agy-soul/tarball/v0.2.2',
+          });
+        }
+        return mockBinaryResponse(tarballBuf);
+      },
+    });
+
+    await assert.rejects(
+      () => updater.applyUpdate(),
+      (err) => err.code === 'ENOSPC' && err.rolledBack === true,
+    );
+
+    // sidecars/soul_studio inode preserved, original files intact, newly added file removed
+    assert.equal(fs.statSync(studioDir).ino, studioInoBefore);
+    assert.equal(fs.readFileSync(path.join(studioDir, 'main.mjs'), 'utf8'), '// original main\n');
+    assert.equal(fs.readFileSync(path.join(studioDir, 'sidecar.json'), 'utf8'), '{"command":"node"}\n');
+    assert.equal(fs.existsSync(path.join(studioDir, 'a-new-file.mjs')), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+    assert.deepEqual(fs.readdirSync(pluginsDir), ['agy-soul']);
+    assert.equal(fs.existsSync(path.join(dataDir, 'updates', 'pending-journal.json')), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('recoverPendingUpdate completes forward when staged bundle is valid and rolls back when only backup exists', () => {
+  const tmp = makeTempDir('agy-soul-journal-recover-');
+  try {
+    const pluginRoot = path.join(tmp, 'plugins', 'agy-soul');
+    const dataDir = path.join(tmp, 'user-data');
+    const updatesDir = path.join(dataDir, 'updates');
+    const journalPath = path.join(updatesDir, 'pending-journal.json');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', extraMarker: 'partial-corrupt' });
+    const updater = createUpdater({ pluginRoot, dataDir });
+
+    // Case A: valid stageDir -> completes forward to v0.2.2
+    const workA = path.join(updatesDir, 'staging', 'op-forward');
+    const stageA = path.join(workA, 'stage');
+    const backupA = path.join(workA, 'backup');
+    createFakePluginTree(stageA, { version: '0.2.2', extraMarker: 'forward-v0.2.2' });
+    createFakePluginTree(backupA, { version: '0.2.0', extraMarker: 'backup-v0.2.0' });
+    fs.mkdirSync(updatesDir, { recursive: true });
+    fs.writeFileSync(
+      journalPath,
+      JSON.stringify({
+        version: 1,
+        opId: 'op-forward',
+        pluginRoot,
+        fromVersion: '0.2.0',
+        toVersion: '0.2.2',
+        workDir: workA,
+        stageDir: stageA,
+        backupDir: backupA,
+      }),
+      'utf8',
+    );
+
+    const resA = updater.recoverPendingUpdate();
+    assert.equal(resA.recovered, true);
+    assert.equal(resA.action, 'completed-forward');
+    assert.equal(resA.toVersion, '0.2.2');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.2');
+    assert.equal(fs.readFileSync(path.join(pluginRoot, 'core', 'marker.txt'), 'utf8'), 'core:forward-v0.2.2\n');
+    assert.equal(fs.existsSync(journalPath), false);
+    assert.equal(fs.existsSync(workA), false);
+
+    // Case B: missing/corrupt stageDir with valid backupDir -> rolls back to v0.2.0
+    const workB = path.join(updatesDir, 'staging', 'op-rollback');
+    const stageB = path.join(workB, 'stage');
+    const backupB = path.join(workB, 'backup');
+    fs.mkdirSync(stageB, { recursive: true }); // incomplete stage
+    createFakePluginTree(backupB, { version: '0.2.0', extraMarker: 'restored-v0.2.0' });
+    fs.writeFileSync(
+      journalPath,
+      JSON.stringify({
+        version: 1,
+        opId: 'op-rollback',
+        pluginRoot,
+        fromVersion: '0.2.0',
+        toVersion: '0.2.3',
+        workDir: workB,
+        stageDir: stageB,
+        backupDir: backupB,
+      }),
+      'utf8',
+    );
+
+    const resB = updater.recoverPendingUpdate();
+    assert.equal(resB.recovered, true);
+    assert.equal(resB.action, 'rolled-back');
+    assert.equal(resB.fromVersion, '0.2.0');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+    assert.equal(fs.readFileSync(path.join(pluginRoot, 'core', 'marker.txt'), 'utf8'), 'core:restored-v0.2.0\n');
+    assert.equal(fs.existsSync(journalPath), false);
+    assert.equal(fs.existsSync(workB), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('installCopy updates existing copy installation in-place without replacing sidecars/soul_studio directory handle', () => {
+  const tmp = makeTempDir('agy-soul-install-inplace-');
+  try {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const userDataDir = path.join(tmp, 'user-data');
+    const targetPath = path.join(pluginsDir, 'agy-soul');
+
+    installCopy({ pluginsDir, dataDir: userDataDir, logger: null });
+    const studioDir = path.join(targetPath, 'sidecars', 'soul_studio');
+    const studioInoBefore = fs.statSync(studioDir).ino;
+    fs.writeFileSync(path.join(studioDir, 'stale-runtime.mjs'), '// stale\n', 'utf8');
+
+    const res = installCopy({ pluginsDir, dataDir: userDataDir, logger: null });
+    assert.equal(res.ok, true);
+    assert.equal(fs.statSync(studioDir).ino, studioInoBefore);
+    assert.equal(fs.existsSync(path.join(studioDir, 'stale-runtime.mjs')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'main.mjs')), true);
+    assert.deepEqual(fs.readdirSync(pluginsDir), ['agy-soul']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test(
+  'Windows live CWD lock: applyUpdate updates and rolls back while a child holds sidecars/soul_studio as CWD',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const tmp = makeTempDir('agy-soul-win-live-cwd-');
+    const pluginsDir = path.join(tmp, 'plugins');
+    const pluginRoot = path.join(pluginsDir, 'agy-soul');
+    const dataDir = path.join(tmp, 'user-data');
+    const buildParent = path.join(tmp, 'release-build');
+    const releaseTree = path.join(buildParent, 'agy-soul-0.2.2');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', extraMarker: 'v0.2.0' });
+    const studioDir = path.join(pluginRoot, 'sidecars', 'soul_studio');
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'main.mjs'), '// v0.2.0 main\n', 'utf8');
+    fs.writeFileSync(path.join(studioDir, 'stale.mjs'), '// remove\n', 'utf8');
+
+    createFakePluginTree(releaseTree, { version: '0.2.2', extraMarker: 'v0.2.2' });
+    fs.mkdirSync(path.join(releaseTree, 'sidecars', 'soul_studio'), { recursive: true });
+    fs.writeFileSync(path.join(releaseTree, 'sidecars', 'soul_studio', 'main.mjs'), '// v0.2.2 main\n', 'utf8');
+    const tarballBuf = createTarGzBuffer(buildParent, 'agy-soul-0.2.2');
+
+    const child = spawn(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000)'], {
+      cwd: studioDir,
+      stdio: ['ignore', 'pipe', 'inherit'],
+      windowsHide: true,
+    });
+    const exited = once(child, 'exit');
+
+    try {
+      await once(child.stdout, 'data');
+
+      const mockFetch = async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return mockJsonResponse({
+            tag_name: 'v0.2.2',
+            tarball_url: 'https://api.github.com/repos/SparkBubble/agy-soul/tarball/v0.2.2',
+          });
+        }
+        return mockBinaryResponse(tarballBuf);
+      };
+
+      // 1. Rollback while CWD is locked
+      const failingUpdater = createUpdater({
+        pluginRoot,
+        dataDir,
+        _writeOverride: (srcFile, dstFile, rel) => {
+          if (rel === 'sidecars/soul_studio/main.mjs') {
+            const err = new Error('Simulated disk error');
+            err.code = 'ENOSPC';
+            throw err;
+          }
+          fs.copyFileSync(srcFile, dstFile);
+        },
+        fetchImpl: mockFetch,
+      });
+      await assert.rejects(
+        () => failingUpdater.applyUpdate(),
+        (err) => err.code === 'ENOSPC' && err.rolledBack === true,
+      );
+      assert.equal(fs.readFileSync(path.join(studioDir, 'main.mjs'), 'utf8'), '// v0.2.0 main\n');
+      assert.equal(fs.existsSync(path.join(studioDir, 'stale.mjs')), true);
+
+      // 2. Full update while CWD is locked
+      const okUpdater = createUpdater({ pluginRoot, dataDir, fetchImpl: mockFetch });
+      const res = await okUpdater.applyUpdate();
+      assert.equal(res.ok, true);
+      assert.equal(res.toVersion, '0.2.2');
+      assert.equal(child.exitCode, null);
+      assert.equal(fs.readFileSync(path.join(studioDir, 'main.mjs'), 'utf8'), '// v0.2.2 main\n');
+      assert.equal(fs.existsSync(path.join(studioDir, 'stale.mjs')), false);
+      assert.deepEqual(fs.readdirSync(pluginsDir), ['agy-soul']);
+    } finally {
+      child.kill();
+      await exited;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+);

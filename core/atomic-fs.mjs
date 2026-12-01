@@ -130,6 +130,48 @@ export function atomicWriteJsonSync(filePath, obj) {
 }
 
 /**
+ * Atomically serialize, fsync, and rename a JSON file for crash-recovery journals.
+ *
+ * @param {string} filePath
+ * @param {unknown} obj
+ */
+export function atomicWriteJsonFsyncSync(filePath, obj) {
+  const target = path.resolve(filePath);
+  const dir = path.dirname(target);
+  ensureDirSync(dir);
+
+  const unique = `${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(dir, `.${path.basename(target)}.${unique}.tmp`);
+  const content = `${JSON.stringify(obj, null, 2)}\n`;
+
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    renameSyncWithRetry(tmpPath, target);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore cleanup errors so the original error propagates cleanly.
+    }
+    throw err;
+  }
+}
+
+/**
  * Fail-open UTF-8 file read. Returns fallback on ENOENT or any read error.
  *
  * @template T

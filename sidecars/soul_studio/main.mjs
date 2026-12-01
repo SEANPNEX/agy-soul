@@ -261,11 +261,19 @@ export function createStudioController(opts = {}) {
       ? opts.updater
       : (() => {
           try {
-            return createUpdater({
+            const resolvedDataDir = getDataDir(storeOpts);
+            const u = createUpdater({
               ...(opts.pluginRoot ? { pluginRoot: opts.pluginRoot } : {}),
-              cacheFile: path.join(getDataDir(storeOpts), 'update-cache.json'),
+              dataDir: resolvedDataDir,
+              cacheFile: path.join(resolvedDataDir, 'update-cache.json'),
               env,
             });
+            try {
+              u.recoverPendingUpdate?.();
+            } catch {
+              // Fail-open: never block Soul Studio startup if boot recovery encounters an error
+            }
+            return u;
           } catch {
             return null;
           }

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renameSyncWithRetry } from '../core/atomic-fs.mjs';
 import { getDataDir, getPaths, isSameWorkspacePath } from '../core/paths.mjs';
-import { PLUGIN_NAME, RUNTIME_ENTRIES } from '../core/updater.mjs';
+import { PLUGIN_NAME, RUNTIME_ENTRIES, syncDirectoryLockSafe } from '../core/updater.mjs';
 
 export { PLUGIN_NAME, RUNTIME_ENTRIES };
 
@@ -296,63 +296,119 @@ export function installCopy({
   }
 
   const unique = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
-  const stageDir = path.join(targetParentDir, `.${PLUGIN_NAME}.staging-${unique}`);
-  const backupPath = path.join(targetParentDir, `.${PLUGIN_NAME}.backup-${unique}`);
   const copied = [];
   const skipped = [];
   const migratedFromSymlink = info.state === 'symlink' || info.state === 'broken-symlink';
-  let movedExistingToBackup = false;
+  const useInPlaceDirSync = info.state === 'copy' || info.state === 'unrelated-dir';
+  const updatesDir = path.join(resolvedDataDir, 'updates');
 
-  try {
-    fs.mkdirSync(stageDir, { recursive: true });
-    for (const rel of entries) {
-      const src = path.join(resolvedSource, rel);
-      if (!fs.existsSync(src)) {
-        skipped.push(rel);
-        continue;
+  if (useInPlaceDirSync) {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `${PLUGIN_NAME}-install-`));
+    const stageDir = path.join(workDir, 'stage');
+    const backupDir = path.join(workDir, 'backup');
+    let syncStarted = false;
+
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+      fs.mkdirSync(backupDir, { recursive: true });
+      for (const rel of entries) {
+        const src = path.join(resolvedSource, rel);
+        if (!fs.existsSync(src)) {
+          skipped.push(rel);
+          continue;
+        }
+        const dest = path.join(stageDir, rel);
+        fs.cpSync(src, dest, { recursive: true, dereference: true });
+        copied.push(rel);
       }
-      const dest = path.join(stageDir, rel);
-      fs.cpSync(src, dest, { recursive: true, dereference: true });
-      copied.push(rel);
-    }
 
-    if (!isAgySoulPluginDir(stageDir)) {
-      throw new Error(`暂存目录校验失败：缺少有效的 ${PLUGIN_NAME} plugin.json`);
-    }
+      if (!isAgySoulPluginDir(stageDir)) {
+        throw new Error(`暂存目录校验失败：缺少有效的 ${PLUGIN_NAME} plugin.json`);
+      }
 
-    if (info.state !== 'not-installed') {
-      moveInstallEntrySafe(resolvedTarget, backupPath, { isSymlink: migratedFromSymlink });
-      movedExistingToBackup = true;
-    }
-
-    moveInstallEntrySafe(stageDir, resolvedTarget);
-  } catch (err) {
-    if (movedExistingToBackup && safeLstat(backupPath) && !safeLstat(resolvedTarget)) {
+      fs.cpSync(resolvedTarget, backupDir, { recursive: true, dereference: true });
+      syncStarted = true;
+      syncDirectoryLockSafe({
+        sourceDir: stageDir,
+        targetDir: resolvedTarget,
+        updatesDir,
+      });
+    } catch (err) {
+      if (syncStarted && fs.existsSync(backupDir)) {
+        try {
+          syncDirectoryLockSafe({
+            sourceDir: backupDir,
+            targetDir: resolvedTarget,
+            updatesDir,
+          });
+        } catch {
+          /* preserve original error */
+        }
+      }
+      throw err;
+    } finally {
       try {
-        moveInstallEntrySafe(backupPath, resolvedTarget, { isSymlink: migratedFromSymlink });
+        fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch {
-        /* preserve original error */
+        /* ignore */
       }
     }
-    try {
-      fs.rmSync(stageDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
+  } else {
+    const stageDir = path.join(targetParentDir, `.${PLUGIN_NAME}.staging-${unique}`);
+    const backupPath = path.join(targetParentDir, `.${PLUGIN_NAME}.backup-${unique}`);
+    let movedExistingToBackup = false;
 
-  // Clean up previous installation backup after atomic swap succeeded
-  if (movedExistingToBackup) {
     try {
-      if (migratedFromSymlink) {
-        // Explicitly remove the moved symlink/junction entry so its target is NEVER touched
-        removeSymlinkOrJunction(backupPath);
-      } else {
-        fs.rmSync(backupPath, { recursive: true, force: true });
+      fs.mkdirSync(stageDir, { recursive: true });
+      for (const rel of entries) {
+        const src = path.join(resolvedSource, rel);
+        if (!fs.existsSync(src)) {
+          skipped.push(rel);
+          continue;
+        }
+        const dest = path.join(stageDir, rel);
+        fs.cpSync(src, dest, { recursive: true, dereference: true });
+        copied.push(rel);
       }
-    } catch {
-      /* non-fatal cleanup warning */
+
+      if (!isAgySoulPluginDir(stageDir)) {
+        throw new Error(`暂存目录校验失败：缺少有效的 ${PLUGIN_NAME} plugin.json`);
+      }
+
+      if (info.state !== 'not-installed') {
+        moveInstallEntrySafe(resolvedTarget, backupPath, { isSymlink: migratedFromSymlink });
+        movedExistingToBackup = true;
+      }
+
+      moveInstallEntrySafe(stageDir, resolvedTarget);
+    } catch (err) {
+      if (movedExistingToBackup && safeLstat(backupPath) && !safeLstat(resolvedTarget)) {
+        try {
+          moveInstallEntrySafe(backupPath, resolvedTarget, { isSymlink: migratedFromSymlink });
+        } catch {
+          /* preserve original error */
+        }
+      }
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+
+    // Clean up previous installation backup after atomic swap succeeded
+    if (movedExistingToBackup) {
+      try {
+        if (migratedFromSymlink) {
+          // Explicitly remove the moved symlink/junction entry so its target is NEVER touched
+          removeSymlinkOrJunction(backupPath);
+        } else {
+          fs.rmSync(backupPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        }
+      } catch {
+        /* non-fatal cleanup warning */
+      }
     }
   }
 

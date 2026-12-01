@@ -11,7 +11,9 @@
  * - Enforces request/download timeouts, download size cap, gzip magic bytes,
  *   optional SHA-256 verification, and no-shell `tar` archive inspection & extraction.
  * - Stages & validates plugin.json (name === 'agy-soul') and REQUIRED_RUNTIME_ENTRIES
- *   before backing up and atomically swapping runtime entries, with full rollback on error.
+ *   before backing up and performing Windows lock-safe in-place sync of runtime entries
+ *   (never renaming/deleting live directories like `sidecars/soul_studio`), with full
+ *   lock-safe rollback, crash-recovery journal, and retired `.old.<ts>` boot sweep.
  */
 
 import { execFile as execFileCallback } from 'node:child_process';
@@ -21,7 +23,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { atomicWriteJsonSync, safeReadJsonSync } from './atomic-fs.mjs';
+import {
+  atomicWriteJsonFsyncSync,
+  atomicWriteJsonSync,
+  renameSyncWithRetry,
+  safeReadJsonSync,
+} from './atomic-fs.mjs';
 
 const defaultExecFileAsync = promisify(execFileCallback);
 
@@ -50,8 +57,11 @@ const MAX_RATELIMIT_BACKOFF_MS = 60 * 60 * 1000;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const RETIRED_FILE_RE = /\.old\.\d{10,}(?:\.\d+)?$/;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const SAFE_TAG_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const FILE_RETRY_DELAYS_MS = [15, 35, 75];
+const SLEEP_BUFFER = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
 export const RUNTIME_ENTRIES = Object.freeze([
   'plugin.json',
@@ -661,29 +671,364 @@ function validateStagedPluginRoot(stagedRoot, { expectedVersion = '', currentVer
   };
 }
 
-function moveEntrySafe(srcPath, dstPath) {
+function sleepSyncMs(ms) {
+  if (SLEEP_BUFFER && typeof Atomics?.wait === 'function') {
+    try {
+      Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+      return;
+    } catch {
+      /* fallback below */
+    }
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    /* bounded short fallback spin */
+  }
+}
+
+function readRetiredFilesList(updatesDir) {
+  if (!updatesDir) return [];
+  const parsed = safeReadJsonSync(path.join(updatesDir, 'retired-files.json'), null);
+  return Array.isArray(parsed) ? parsed.filter((p) => typeof p === 'string' && p.trim()) : [];
+}
+
+function writeRetiredFilesList(updatesDir, list) {
+  if (!updatesDir) return;
+  fs.mkdirSync(updatesDir, { recursive: true });
+  atomicWriteJsonSync(path.join(updatesDir, 'retired-files.json'), [...new Set(list)]);
+}
+
+function recordRetiredFiles(updatesDir, newlyRetired) {
+  if (!updatesDir || !Array.isArray(newlyRetired) || newlyRetired.length === 0) return;
   try {
-    fs.renameSync(srcPath, dstPath);
+    const prev = readRetiredFilesList(updatesDir);
+    writeRetiredFilesList(updatesDir, [...prev, ...newlyRetired]);
+  } catch {
+    /* non-fatal retired-files metadata write failure */
+  }
+}
+
+/**
+ * Sweep unlocked `*.old.<ts>` retired files recorded during Windows EBUSY/EPERM swaps.
+ *
+ * @param {string} updatesDir
+ * @returns {{ removed: number, remaining: number }}
+ */
+export function sweepRetiredFiles(updatesDir) {
+  if (!updatesDir) return { removed: 0, remaining: 0 };
+  const list = readRetiredFilesList(updatesDir);
+  if (list.length === 0) return { removed: 0, remaining: 0 };
+
+  const remaining = [];
+  let removed = 0;
+  for (const oldPath of list) {
+    const absOld = path.resolve(oldPath);
+    if (!fs.existsSync(absOld)) {
+      removed += 1;
+      continue;
+    }
+    try {
+      const lst = fs.lstatSync(absOld);
+      if (lst.isSymbolicLink() || !lst.isFile() || !RETIRED_FILE_RE.test(absOld)) {
+        continue;
+      }
+      fs.unlinkSync(absOld);
+      removed += 1;
+    } catch {
+      remaining.push(oldPath);
+    }
+  }
+  try {
+    writeRetiredFilesList(updatesDir, remaining);
+  } catch {
+    /* ignore */
+  }
+  return { removed, remaining: remaining.length };
+}
+
+function allocateRetiredPath(dstFile, nowMs) {
+  let candidate = `${dstFile}.old.${nowMs}`;
+  let seq = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = `${dstFile}.old.${nowMs}.${seq}`;
+    seq += 1;
+  }
+  return candidate;
+}
+
+function listAllRelFiles(rootDir) {
+  const out = [];
+  if (!fs.existsSync(rootDir)) return out;
+
+  function walk(curAbs, relPrefix) {
+    for (const name of fs.readdirSync(curAbs)) {
+      const full = path.join(curAbs, name);
+      const rel = relPrefix ? path.posix.join(relPrefix, name) : name;
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        walk(full, rel);
+      } else if (lst.isFile()) {
+        out.push(rel);
+      }
+    }
+  }
+  walk(rootDir, '');
+  return out;
+}
+
+function copyFileWithTransientRetry(srcFile, dstFile) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= FILE_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.copyFileSync(srcFile, dstFile);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const retryable = Boolean(err && LOCK_ERROR_CODES.has(err.code));
+      if (!retryable) throw err;
+      if (attempt === 0 && (err.code === 'EPERM' || err.code === 'EACCES') && fs.existsSync(dstFile)) {
+        try {
+          fs.chmodSync(dstFile, 0o666);
+        } catch {
+          /* ignore chmod failure on locked files */
+        }
+      }
+      if (attempt === FILE_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      sleepSyncMs(FILE_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
+function copyFileLockSafe(srcFile, dstFile, { nowMs = Date.now(), retiredFiles = [], writeOverride = null, rel = '' } = {}) {
+  fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+  try {
+    if (fs.existsSync(dstFile) && fs.lstatSync(dstFile).isDirectory()) {
+      fs.rmSync(dstFile, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  } catch {
+    /* proceed to copy/retire */
+  }
+
+  try {
+    if (typeof writeOverride === 'function') {
+      writeOverride(srcFile, dstFile, rel);
+    } else {
+      copyFileWithTransientRetry(srcFile, dstFile);
+    }
   } catch (err) {
-    if (err && (err.code === 'EXDEV' || LOCK_ERROR_CODES.has(err.code))) {
-      fs.cpSync(srcPath, dstPath, { recursive: true, force: true, dereference: true });
-      fs.rmSync(srcPath, { recursive: true, force: true });
+    if (LOCK_ERROR_CODES.has(err?.code) && fs.existsSync(dstFile)) {
+      const retiredFile = allocateRetiredPath(dstFile, nowMs);
+      renameSyncWithRetry(dstFile, retiredFile);
+      copyFileWithTransientRetry(srcFile, dstFile);
+      retiredFiles.push(retiredFile);
       return;
     }
     throw err;
   }
 }
 
-function createWorkDirNear(pluginRoot) {
-  const unique = `.${PLUGIN_NAME}.update-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
-  const parentDir = path.dirname(pluginRoot);
-  try {
-    const nearDir = path.join(parentDir, unique);
-    fs.mkdirSync(nearDir, { recursive: true });
-    return nearDir;
-  } catch {
-    return fs.mkdtempSync(path.join(os.tmpdir(), `${PLUGIN_NAME}-update-`));
+function removeFileLockSafe(filePath, { nowMs = Date.now(), retiredFiles = [] } = {}) {
+  if (!fs.existsSync(filePath)) return false;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= FILE_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return true;
+      lastErr = err;
+      const retryable = Boolean(err && LOCK_ERROR_CODES.has(err.code));
+      if (!retryable) throw err;
+      if (attempt === 0 && (err.code === 'EPERM' || err.code === 'EACCES')) {
+        try {
+          fs.chmodSync(filePath, 0o666);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (attempt === FILE_RETRY_DELAYS_MS.length) break;
+      sleepSyncMs(FILE_RETRY_DELAYS_MS[attempt]);
+    }
   }
+  if (LOCK_ERROR_CODES.has(lastErr?.code) && fs.existsSync(filePath)) {
+    const retiredFile = allocateRetiredPath(filePath, nowMs);
+    try {
+      renameSyncWithRetry(filePath, retiredFile);
+      retiredFiles.push(retiredFile);
+      return true;
+    } catch {
+      /* leave for next sweep */
+      return false;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return false;
+}
+
+function pruneEmptyDirsSafe(rootDir) {
+  if (!fs.existsSync(rootDir)) return;
+  function walk(curDir) {
+    let names;
+    try {
+      names = fs.readdirSync(curDir);
+    } catch {
+      return;
+    }
+    for (const entry of names) {
+      const sub = path.join(curDir, entry);
+      try {
+        const lst = fs.lstatSync(sub);
+        if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+        walk(sub);
+        if (fs.readdirSync(sub).length === 0) {
+          fs.rmdirSync(sub);
+        }
+      } catch {
+        /* ignore locked CWD or non-empty directory */
+      }
+    }
+  }
+  walk(rootDir);
+}
+
+/**
+ * Windows lock-safe in-place directory sync:
+ * - Overwrites files in place without renaming or deleting `targetDir` or its live subdirectories
+ *   (avoids Windows CWD `EPERM`/`EBUSY` handle failures on `sidecars/soul_studio`).
+ * - On per-file `EBUSY`/`EPERM`/`EACCES`, renames the locked file aside to `<file>.old.<ts>`
+ *   and records it in `updatesDir/retired-files.json` for boot-time cleanup.
+ * - Removes stale files no longer present in `sourceDir` and prunes empty subdirectories safely.
+ *
+ * @param {{ sourceDir: string, targetDir: string, updatesDir?: string, nowMs?: number, writeOverride?: Function | null, relPrefix?: string }} opts
+ */
+export function syncDirectoryLockSafe({
+  sourceDir,
+  targetDir,
+  updatesDir = '',
+  nowMs = Date.now(),
+  writeOverride = null,
+  relPrefix = '',
+}) {
+  const absSrc = path.resolve(sourceDir);
+  const absDst = path.resolve(targetDir);
+
+  if (fs.existsSync(absDst) && !fs.lstatSync(absDst).isDirectory()) {
+    fs.unlinkSync(absDst);
+  }
+  fs.mkdirSync(absDst, { recursive: true });
+
+  const incomingFiles = listAllRelFiles(absSrc);
+  const incomingSet = new Set(incomingFiles);
+  const existingFiles = listAllRelFiles(absDst);
+  const retiredFiles = [];
+
+  for (const rel of incomingFiles) {
+    const srcFile = path.join(absSrc, rel);
+    const dstFile = path.join(absDst, rel);
+    const fullRel = relPrefix ? path.posix.join(relPrefix, rel) : rel;
+    copyFileLockSafe(srcFile, dstFile, { nowMs, retiredFiles, writeOverride, rel: fullRel });
+  }
+
+  let removedStale = 0;
+  for (const rel of existingFiles) {
+    if (incomingSet.has(rel)) continue;
+    if (RETIRED_FILE_RE.test(rel)) continue;
+    const staleFile = path.join(absDst, rel);
+    if (removeFileLockSafe(staleFile, { nowMs, retiredFiles })) {
+      removedStale += 1;
+    }
+  }
+
+  recordRetiredFiles(updatesDir, retiredFiles);
+  pruneEmptyDirsSafe(absDst);
+
+  return {
+    syncedFiles: incomingFiles.length,
+    removedStale,
+    retiredFiles,
+  };
+}
+
+function removeEntryLockSafe(targetEntry, { nowMs = Date.now(), retiredFiles = [] } = {}) {
+  if (!fs.existsSync(targetEntry)) return;
+  const st = fs.lstatSync(targetEntry);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    removeFileLockSafe(targetEntry, { nowMs, retiredFiles });
+    return;
+  }
+  for (const rel of listAllRelFiles(targetEntry)) {
+    if (RETIRED_FILE_RE.test(rel)) continue;
+    removeFileLockSafe(path.join(targetEntry, rel), { nowMs, retiredFiles });
+  }
+  pruneEmptyDirsSafe(targetEntry);
+  try {
+    if (fs.existsSync(targetEntry) && fs.readdirSync(targetEntry).length === 0) {
+      fs.rmdirSync(targetEntry);
+    }
+  } catch {
+    /* ignore locked directory */
+  }
+}
+
+function syncEntryFromSourceLockSafe({
+  rel,
+  sourceEntry,
+  targetEntry,
+  updatesDir = '',
+  nowMs = Date.now(),
+  retiredFiles = [],
+  writeOverride = null,
+}) {
+  const hasSource = fs.existsSync(sourceEntry);
+  if (!hasSource) {
+    if (fs.existsSync(targetEntry)) {
+      removeEntryLockSafe(targetEntry, { nowMs, retiredFiles });
+    }
+    return;
+  }
+
+  const srcStat = fs.lstatSync(sourceEntry);
+  if (srcStat.isDirectory()) {
+    const res = syncDirectoryLockSafe({
+      sourceDir: sourceEntry,
+      targetDir: targetEntry,
+      updatesDir,
+      nowMs,
+      writeOverride,
+      relPrefix: rel,
+    });
+    for (const r of res.retiredFiles) retiredFiles.push(r);
+    return;
+  }
+
+  copyFileLockSafe(sourceEntry, targetEntry, {
+    nowMs,
+    retiredFiles,
+    writeOverride,
+    rel,
+  });
+}
+
+function rmDirSafe(dirPath) {
+  if (!dirPath) return;
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch {
+    /* ignore */
+  }
+}
+
+function createWorkDir(updatesDir, opId) {
+  if (updatesDir) {
+    const dir = path.join(updatesDir, 'staging', opId);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), `${PLUGIN_NAME}-update-`));
 }
 
 /**
@@ -693,6 +1038,8 @@ function createWorkDirNear(pluginRoot) {
  */
 export function createUpdater({
   pluginRoot = DEFAULT_PLUGIN_ROOT,
+  dataDir = '',
+  updatesDir = '',
   repo = '',
   currentVersion = '',
   apiBase = DEFAULT_API_BASE,
@@ -716,8 +1063,15 @@ export function createUpdater({
   onRollback = null,
   onAfterUpdate = null,
   _swapEntryOverride = null,
+  _writeOverride = null,
 } = {}) {
   const absPluginRoot = path.resolve(String(pluginRoot || DEFAULT_PLUGIN_ROOT));
+  const absUpdatesDir = updatesDir
+    ? path.resolve(String(updatesDir))
+    : dataDir
+      ? path.join(path.resolve(String(dataDir)), 'updates')
+      : '';
+  const journalPath = absUpdatesDir ? path.join(absUpdatesDir, 'pending-journal.json') : '';
   const normalizedApiBase = String(apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
   const normalizedWebBase = String(webBase || DEFAULT_WEB_BASE).replace(/\/+$/, '');
   const effectiveTtlMs = Number.isFinite(cacheTtlMs) ? cacheTtlMs : updateCheckTtlMs;
@@ -1331,11 +1685,14 @@ export function createUpdater({
     updateInProgress = true;
     const repoInfo = resolveRepoInfo();
     const fromVersion = resolveCurrentVersion();
+    const opId = `upd-${nowFn()}-${randomBytes(4).toString('hex')}`;
     let workDir = '';
-    let swapStarted = false;
-    let swappedEntries = [];
+    let stageDir = '';
     let backupDir = '';
-    let oldHoldDir = '';
+    let swapStarted = false;
+    let journalWritten = false;
+    let swappedEntries = [];
+    const retiredFiles = [];
 
     try {
       // 2. Resolve upstream metadata (zero client-supplied URLs)
@@ -1361,6 +1718,7 @@ export function createUpdater({
             fromVersion,
             toVersion: fromVersion,
             targetTag: releaseMeta.latestTag || '',
+            retiredFiles: [],
             willRestart: false,
             message: `Already up to date (v${fromVersion}).`,
           };
@@ -1412,18 +1770,16 @@ export function createUpdater({
         );
       }
 
-      // 4. Stage & inspect/extract archive with no-shell `tar`
-      workDir = createWorkDirNear(absPluginRoot);
+      // 4. Stage & inspect/extract archive out-of-tree (never polluting plugins/)
+      workDir = createWorkDir(absUpdatesDir, opId);
       const archivePath = path.join(workDir, 'release.tar.gz');
       const extractDir = path.join(workDir, 'extract');
-      const stageDir = path.join(workDir, 'stage');
+      stageDir = path.join(workDir, 'stage');
       backupDir = path.join(workDir, 'backup');
-      oldHoldDir = path.join(workDir, 'old');
 
       fs.mkdirSync(extractDir, { recursive: true });
       fs.mkdirSync(stageDir, { recursive: true });
       fs.mkdirSync(backupDir, { recursive: true });
-      fs.mkdirSync(oldHoldDir, { recursive: true });
       fs.writeFileSync(archivePath, dlResult.buffer);
 
       let listResult;
@@ -1432,6 +1788,7 @@ export function createUpdater({
           cwd: workDir,
           timeout: extractTimeoutMs,
           maxBuffer: 8 * 1024 * 1024,
+          windowsHide: true,
         });
       } catch (err) {
         throw makeUpdaterError(
@@ -1447,6 +1804,7 @@ export function createUpdater({
           cwd: workDir,
           timeout: extractTimeoutMs,
           maxBuffer: 8 * 1024 * 1024,
+          windowsHide: true,
         });
       } catch (err) {
         throw makeUpdaterError(
@@ -1503,11 +1861,15 @@ export function createUpdater({
         }
       }
 
-      // 5. Back up current runtime entries from pluginRoot (never touching user data)
+      // 5. Back up current runtime entries from pluginRoot (excluding retired *.old.* files, never touching user data)
       for (const rel of RUNTIME_ENTRIES) {
         const cur = path.join(absPluginRoot, rel);
         if (!fs.existsSync(cur)) continue;
-        fs.cpSync(cur, path.join(backupDir, rel), { recursive: true, dereference: true });
+        fs.cpSync(cur, path.join(backupDir, rel), {
+          recursive: true,
+          dereference: true,
+          filter: (p) => !RETIRED_FILE_RE.test(String(p).replace(/\\/g, '/')),
+        });
       }
 
       if (typeof onBeforeSwap === 'function') {
@@ -1518,14 +1880,32 @@ export function createUpdater({
         });
       }
 
-      // 6. Atomically swap runtime entries into pluginRoot
+      // Persist crash-recovery journal via fsync before mutating live plugin files
+      if (journalPath) {
+        atomicWriteJsonFsyncSync(journalPath, {
+          version: 1,
+          opId,
+          action: 'self-update',
+          pluginRoot: absPluginRoot,
+          fromVersion,
+          toVersion: validated.version,
+          workDir,
+          stageDir,
+          backupDir,
+          startedAt: new Date(nowFn()).toISOString(),
+        });
+        journalWritten = true;
+      }
+
+      // 6. Windows lock-safe in-place sync of runtime entries into pluginRoot
+      //    (never renames or deletes live directories such as `sidecars/soul_studio` CWD)
       swapStarted = true;
       swappedEntries = [];
+      const syncNowMs = nowFn();
 
       for (const rel of RUNTIME_ENTRIES) {
         const stagedEntry = path.join(stageDir, rel);
         const targetEntry = path.join(absPluginRoot, rel);
-        const holdEntry = path.join(oldHoldDir, rel);
         const hasStaged = fs.existsSync(stagedEntry);
         const hasTarget = fs.existsSync(targetEntry);
 
@@ -1534,19 +1914,28 @@ export function createUpdater({
         swappedEntries.push(rel);
 
         if (typeof _swapEntryOverride === 'function') {
-          _swapEntryOverride({ rel, stagedEntry, targetEntry, holdEntry, hasStaged, hasTarget });
+          _swapEntryOverride({ rel, stagedEntry, targetEntry, hasStaged, hasTarget });
         }
 
-        if (hasTarget) {
-          moveEntrySafe(targetEntry, holdEntry);
-        }
-        if (hasStaged) {
-          moveEntrySafe(stagedEntry, targetEntry);
-        }
+        syncEntryFromSourceLockSafe({
+          rel,
+          sourceEntry: stagedEntry,
+          targetEntry,
+          updatesDir: absUpdatesDir,
+          nowMs: syncNowMs,
+          retiredFiles,
+          writeOverride: _writeOverride,
+        });
       }
 
-      // 7. Clean up temporary workspace & update cached status
-      fs.rmSync(workDir, { recursive: true, force: true });
+      recordRetiredFiles(absUpdatesDir, retiredFiles);
+
+      // 7. Clear crash-recovery journal, clean up temporary workspace & update cached status
+      if (journalWritten && journalPath) {
+        rmDirSafe(journalPath);
+        journalWritten = false;
+      }
+      rmDirSafe(workDir);
       workDir = '';
 
       if (currentVersion) {
@@ -1578,6 +1967,7 @@ export function createUpdater({
         toVersion: validated.version,
         targetTag: resolvedTag || `v${validated.version}`,
         sha256: dlResult.sha256,
+        retiredFiles: [...retiredFiles],
         willRestart,
         message: willRestart
           ? `Updated ${PLUGIN_NAME} from v${fromVersion} to v${validated.version}; restarting sidecar.`
@@ -1593,24 +1983,25 @@ export function createUpdater({
       let rolledBack = false;
       if (swapStarted) {
         rolledBack = true;
+        const rollbackNowMs = nowFn();
         for (let i = swappedEntries.length - 1; i >= 0; i -= 1) {
           const rel = swappedEntries[i];
           const targetEntry = path.join(absPluginRoot, rel);
-          const holdEntry = path.join(oldHoldDir, rel);
           const backupEntry = path.join(backupDir, rel);
           try {
-            if (fs.existsSync(targetEntry)) {
-              fs.rmSync(targetEntry, { recursive: true, force: true });
-            }
-            if (fs.existsSync(holdEntry)) {
-              moveEntrySafe(holdEntry, targetEntry);
-            } else if (fs.existsSync(backupEntry)) {
-              fs.cpSync(backupEntry, targetEntry, { recursive: true, force: true, dereference: true });
-            }
+            syncEntryFromSourceLockSafe({
+              rel,
+              sourceEntry: backupEntry,
+              targetEntry,
+              updatesDir: absUpdatesDir,
+              nowMs: rollbackNowMs,
+              retiredFiles,
+            });
           } catch {
             rolledBack = false;
           }
         }
+        recordRetiredFiles(absUpdatesDir, retiredFiles);
         if (typeof onRollback === 'function') {
           try {
             await onRollback(err, { rolledBack });
@@ -1620,11 +2011,12 @@ export function createUpdater({
         }
       }
 
-      if (workDir && (!swapStarted || rolledBack)) {
-        try {
-          fs.rmSync(workDir, { recursive: true, force: true });
-        } catch {
-          /* ignore */
+      if (!swapStarted || rolledBack) {
+        if (journalWritten && journalPath) {
+          rmDirSafe(journalPath);
+        }
+        if (workDir) {
+          rmDirSafe(workDir);
         }
       }
 
@@ -1641,10 +2033,104 @@ export function createUpdater({
     }
   }
 
+  function isRecoverableStageDir(candidateStageDir) {
+    if (!candidateStageDir || !fs.existsSync(path.join(candidateStageDir, 'plugin.json'))) {
+      return false;
+    }
+    const manifest = safeReadJsonSync(path.join(candidateStageDir, 'plugin.json'), null);
+    if (!manifest || typeof manifest !== 'object' || !parseSemver(manifest.version)) {
+      return false;
+    }
+    const name = typeof manifest.name === 'string' ? manifest.name.trim() : '';
+    if (!name || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(name)) {
+      return false;
+    }
+    const hooksJson = safeReadJsonSync(path.join(candidateStageDir, 'hooks.json'), null);
+    if (!hooksJson || typeof hooksJson !== 'object') {
+      return false;
+    }
+    return REQUIRED_RUNTIME_ENTRIES.every((rel) => fs.existsSync(path.join(candidateStageDir, rel)));
+  }
+
+  /**
+   * Run boot-time retired file sweep (`*.old.<ts>`) and crash-recovery journal replay/rollback.
+   */
+  function recoverPendingUpdate() {
+    const swept = absUpdatesDir ? sweepRetiredFiles(absUpdatesDir) : { removed: 0, remaining: 0 };
+    if (!journalPath || !fs.existsSync(journalPath)) {
+      return { recovered: false, action: 'none', swept };
+    }
+
+    const journal = safeReadJsonSync(journalPath, null);
+    if (!journal || typeof journal !== 'object') {
+      rmDirSafe(journalPath);
+      return { recovered: false, action: 'corrupt-cleared', swept };
+    }
+
+    const targetDir = journal.pluginRoot ? path.resolve(String(journal.pluginRoot)) : absPluginRoot;
+    const envCheck = inspectInstallMode(targetDir);
+    if (envCheck.isSymlink || (envCheck.isGitRepo && !allowGitRepo)) {
+      rmDirSafe(journalPath);
+      return { recovered: false, action: 'blocked-env-cleared', swept };
+    }
+
+    const nowMs = nowFn();
+    const recoveredRetired = [];
+    try {
+      if (isRecoverableStageDir(journal.stageDir)) {
+        for (const rel of RUNTIME_ENTRIES) {
+          syncEntryFromSourceLockSafe({
+            rel,
+            sourceEntry: path.join(journal.stageDir, rel),
+            targetEntry: path.join(targetDir, rel),
+            updatesDir: absUpdatesDir,
+            nowMs,
+            retiredFiles: recoveredRetired,
+          });
+        }
+        recordRetiredFiles(absUpdatesDir, recoveredRetired);
+        if (journal.workDir) rmDirSafe(journal.workDir);
+        rmDirSafe(journalPath);
+        return { recovered: true, action: 'completed-forward', toVersion: journal.toVersion || null, swept };
+      }
+
+      if (journal.backupDir && fs.existsSync(path.join(journal.backupDir, 'plugin.json'))) {
+        for (const rel of RUNTIME_ENTRIES) {
+          syncEntryFromSourceLockSafe({
+            rel,
+            sourceEntry: path.join(journal.backupDir, rel),
+            targetEntry: path.join(targetDir, rel),
+            updatesDir: absUpdatesDir,
+            nowMs,
+            retiredFiles: recoveredRetired,
+          });
+        }
+        recordRetiredFiles(absUpdatesDir, recoveredRetired);
+        if (journal.workDir) rmDirSafe(journal.workDir);
+        else rmDirSafe(journal.backupDir);
+        rmDirSafe(journalPath);
+        return { recovered: true, action: 'rolled-back', fromVersion: journal.fromVersion || null, swept };
+      }
+    } catch (err) {
+      return {
+        recovered: false,
+        action: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        swept,
+      };
+    }
+
+    rmDirSafe(journalPath);
+    return { recovered: false, action: 'stale-cleared', swept };
+  }
+
   return {
     getCachedStatus,
     checkForUpdates,
     applyUpdate,
+    recoverPendingUpdate,
+    recoverPendingJournal: recoverPendingUpdate,
+    sweepRetiredFiles: () => (absUpdatesDir ? sweepRetiredFiles(absUpdatesDir) : { removed: 0, remaining: 0 }),
     isUpdateInProgress: () => updateInProgress,
     inspectInstallMode: () => inspectInstallMode(absPluginRoot),
   };
