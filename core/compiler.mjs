@@ -1,4 +1,4 @@
-import { t } from './i18n.mjs';
+import { DEFAULT_LANGUAGE, normalizeLanguage, t } from './i18n.mjs';
 import { buildContextTimeBlock, buildReunionWhisper } from './temporal.mjs';
 
 const CJK_REGEX = /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/g;
@@ -7,13 +7,20 @@ const CJK_REGEX = /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\
  * Expand `{{char}}` and `{{user}}` macros safely (immune to `$` replacement sequences).
  *
  * @param {string} text
- * @param {{ charName?: string, userName?: string }} [vars]
+ * @param {{ charName?: string, userName?: string, lang?: string }} [vars]
  * @returns {string}
  */
-export function applyMacros(text, { charName, userName } = {}) {
+export function applyMacros(text, { charName, userName, lang = DEFAULT_LANGUAGE } = {}) {
   if (typeof text !== 'string' || !text) return '';
-  const cName = typeof charName === 'string' && charName.trim() ? charName.trim() : t('app.defaultCharName');
-  const uName = typeof userName === 'string' && userName.trim() ? userName.trim() : t('app.defaultUserName');
+  const effectiveLang = normalizeLanguage(lang);
+  const cName =
+    typeof charName === 'string' && charName.trim()
+      ? charName.trim()
+      : t('app.defaultCharName', {}, effectiveLang);
+  const uName =
+    typeof userName === 'string' && userName.trim()
+      ? userName.trim()
+      : t('app.defaultUserName', {}, effectiveLang);
   return text
     .replace(/\{\{\s*char\s*\}\}/gi, () => cName)
     .replace(/\{\{\s*user\s*\}\}/gi, () => uName);
@@ -88,13 +95,16 @@ export function compileFullPrompt(
     temporalAwareness = true,
     reunionGapMinutes = 240,
     memoryBlock = '',
+    lang = DEFAULT_LANGUAGE,
   } = {},
 ) {
   if (!resolved || !resolved.active) return '';
 
+  const effectiveLang = normalizeLanguage(lang);
   const macros = {
-    charName: resolved.character?.name || t('app.defaultCharName'),
-    userName: resolved.user?.name || t('app.defaultUserName'),
+    charName: resolved.character?.name || t('app.defaultCharName', {}, effectiveLang),
+    userName: resolved.user?.name || t('app.defaultUserName', {}, effectiveLang),
+    lang: effectiveLang,
   };
   const mode = resolved.mode === 'immersive' && resolved.character ? 'immersive' : 'companion';
   const sections = [];
@@ -178,12 +188,14 @@ export function compileClearPrompt(prevRuntime = null) {
  * @param {{ reunionWhisper?: string }} [opts]
  * @returns {string}
  */
-export function compileAnchorPrompt(resolved, { reunionWhisper = '' } = {}) {
+export function compileAnchorPrompt(resolved, { reunionWhisper = '', lang = DEFAULT_LANGUAGE } = {}) {
   if (!resolved || !resolved.active) return '';
 
+  const effectiveLang = normalizeLanguage(lang);
   const macros = {
-    charName: resolved.character?.name || t('app.defaultCharName'),
-    userName: resolved.user?.name || t('app.defaultUserName'),
+    charName: resolved.character?.name || t('app.defaultCharName', {}, effectiveLang),
+    userName: resolved.user?.name || t('app.defaultUserName', {}, effectiveLang),
+    lang: effectiveLang,
   };
 
   let rawAnchor = '';
@@ -256,10 +268,14 @@ const SOUL_STUDIO_BADGE_LINK = '[Soul Studio](sidecar://agy-soul/soul_studio/)';
  * @param {{ type: 'full' | 'clear' | 'anchor' | 'reunion' | 'flashback', resolved?: object | null, reason?: string, extra?: Record<string, any>, lang?: string }} params
  * @returns {string}
  */
-export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra = {}, lang = 'zh-CN' } = {}) {
+export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra = {}, lang = DEFAULT_LANGUAGE } = {}) {
+  const effectiveLang = normalizeLanguage(lang);
   const names = [resolved?.character?.name, resolved?.user?.name].filter(Boolean);
-  const pair = names.length > 0 ? names.join(' × ') : t('app.vanilla', {}, lang);
-  const mode = resolved?.mode === 'immersive' ? t('mode.immersive', {}, lang) : t('mode.companion', {}, lang);
+  const pair = names.length > 0 ? names.join(' × ') : t('app.vanilla', {}, effectiveLang);
+  const mode =
+    resolved?.mode === 'immersive'
+      ? t('mode.immersive', {}, effectiveLang)
+      : t('mode.companion', {}, effectiveLang);
 
   if (type === 'full') {
     const reasonKey =
@@ -267,32 +283,37 @@ export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra
         ? 'badge.full.compact'
         : reason === 'reanchor'
           ? 'badge.full.reanchor'
-          : reason === 'switch' || reason === 'change'
-            ? 'badge.full.switch'
-            : 'badge.full.init';
-    const memSuffix = extra?.memoryIncluded ? t('badge.full.memorySuffix', {}, lang) : '';
-    return `${t(reasonKey, { pair, mode, extra: memSuffix }, lang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+          : reason === 'recover'
+            ? 'badge.full.recover'
+            : reason === 'switch' || reason === 'change'
+              ? 'badge.full.switch'
+              : 'badge.full.init';
+    const memSuffix = extra?.memoryIncluded ? t('badge.full.memorySuffix', {}, effectiveLang) : '';
+    return `${t(reasonKey, { pair, mode, extra: memSuffix }, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
   }
 
   if (type === 'clear') {
     const key = reason === 'paused' ? 'badge.clear.paused' : 'badge.clear.default';
-    return `${t(key, {}, lang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+    return `${t(key, {}, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
   }
 
   if (type === 'anchor') {
-    const reunionSuffix = extra?.withReunion ? t('badge.anchor.reunionSuffix', {}, lang) : '';
-    return t('badge.anchor', { pair, extra: reunionSuffix }, lang);
+    const reunionSuffix = extra?.withReunion ? t('badge.anchor.reunionSuffix', {}, effectiveLang) : '';
+    return t('badge.anchor', { pair, extra: reunionSuffix }, effectiveLang);
   }
 
   if (type === 'reunion') {
-    const gap = extra?.gapLabel ? `（${extra.gapLabel}）` : '';
-    return t('badge.reunion', { pair, gap }, lang);
+    const gap = extra?.gapLabel ? t('badge.reunion.gap', { gap: extra.gapLabel }, effectiveLang) : '';
+    return t('badge.reunion', { pair, gap }, effectiveLang);
   }
 
   if (type === 'flashback') {
-    const count = Number.isInteger(extra?.count) && extra.count > 0 ? `（${extra.count} 条）` : '';
-    return t('badge.flashback', { pair, count }, lang);
+    const count =
+      Number.isInteger(extra?.count) && extra.count > 0
+        ? t('badge.flashback.count', { count: extra.count }, effectiveLang)
+        : '';
+    return t('badge.flashback', { pair, count }, effectiveLang);
   }
 
-  return `${t('badge.full.init', { pair, mode, extra: '' }, lang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+  return `${t('badge.full.init', { pair, mode, extra: '' }, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
 }

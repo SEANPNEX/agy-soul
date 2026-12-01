@@ -271,3 +271,45 @@ Verified from `agy-capsule` (`server.mjs`, `host_bridge.mjs`, `sidebar_ui.mjs`),
      - Read active conversation via `window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || ''`. Poll / re-sync on interval, `visibilitychange`, and `focus` (pausing when `document.hidden || window.innerWidth === 0 || window.innerHeight === 0` because closed/pre-warmed aux pane iframes stay mounted at `0×0`).
      - Send `POST` calls via `(window.sidecar?.fetch || fetch)(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Sidecar-Token': token } : {}) }, body: JSON.stringify(payload) })` where `token = new URLSearchParams(location.search).get('token') || window.sidecar?.token || ''`.
    - **Sandbox iframe note**: Host sidecar iframes omit `allow-downloads`, so avoid relying on `<a download>` for core flows; copy-to-clipboard / inline editors work cleanly.
+
+---
+
+## 6. Stage 0 Addendum — Antigravity `2.37.0` Live Probe Findings (`2026-12-01`)
+
+> **Host Runtime**: Google Antigravity `hub-2.37.0` · **Electron**: `44.9.1` · **Chrome**: `152.0.7977.167`
+
+### 6.1 Host Version Detection Sources `[VERIFIED LIVE]`
+- **Process Env (Sidecar / Host)**:
+  - `ANTIGRAVITY_LS_VERSION="hub-2.37.0"`
+  - `ANTIGRAVITY_LS_ADDRESS="localhost:41519"`
+  - `ANTIGRAVITY_APP_DATA_DIR="/home/SparkBubble/.gemini/antigravity"`
+  - `ANTIGRAVITY_AGENTAPI_EXE="/opt/Antigravity/resources/bin/language_server"`
+  - `AGY_BROWSER_ACTIVE_PORT_FILE="/home/SparkBubble/.config/Antigravity/DevToolsActivePort"`
+- **Daemon JSON (`<appDataDir>/daemon/hub_*.json`)**:
+  - Active hub file matching `ANTIGRAVITY_LS_ADDRESS` port (`hub_41519.json`): `{ pid, httpsPort, httpPort, lsVersion: "2.37.0", csrfToken }`.
+  - **Gotcha**: Stale `hub_*.json` files from older Antigravity versions (e.g. `2.31.0`, `2.35.0`) may persist in `daemon/`. `core/host-compat.mjs` must match `hub_<lsPort>.json` first, and when scanning fallback files must verify a live PID (`process.kill(pid, 0)`) and newest `mtime` — never alphabetical order.
+- **Install Dir (`/opt/Antigravity/`)**:
+  - `/opt/Antigravity/resources/app/` does **not** exist (`ENOENT`); resources are packed inside `app.asar`.
+  - **Gotcha**: `/opt/Antigravity/version` contains the **Electron** version (`44.9.1`), NOT Antigravity's version; never parse it as host version.
+- **CDP `/json/version`**:
+  - `User-Agent` includes `Antigravity/2.37.0 Chrome/152.0.7977.167 Electron/44.9.1`.
+
+### 6.2 `PreInvocation` `metadata.user_markdown` Regression & SQLite Invariants `[VERIFIED LIVE]`
+- **Regression on `2.37.0`**: Returning `systemMessage.metadata.user_markdown` from `PreInvocation` triggers a host-side `utils.ScrubInternalFields` panic on `map<string, string>`, dropping the entire injected step even though `hooks/inject.mjs` already wrote `runtime/<convId>.json` (`active: true`, `hash`).
+- **Contract Amendment (overrides L4 default)**:
+  - Default `settings.chatBadgeStyle` is now `'native_collapsible'` (omits `metadata` completely).
+  - `core/host-compat.mjs` automatically enforces `allowMetadata = false` on `2.37.0` even when legacy `settings.json` has `chatBadgeStyle: 'inline_badge'`, while preserving `'inline_badge'` on `2.36.x`.
+  - `runtime/<convId>.json` tracks `lastDeliveryMode` (`'' | 'plain' | 'metadata'`) so active legacy sessions upgraded onto `2.37.0` automatically self-heal with one recovery injection (`reason = 'recover'`).
+- **SQLite Invariants Confirmed Unchanged on `2.37.0`**:
+  - `steps.step_type = 23` still marks `/compact` checkpoints (Lock L2).
+  - `trajectory_metadata_blob` (`id = 'main'`) still uses protobuf field `5` (`parent_conversation_id`) and field `8` (`subagent_spec`) for subagent detection (Lock L6).
+
+### 6.3 Live `2.37.0` Host DOM Selectors & UI Entrypoint Convergence `[VERIFIED LIVE]`
+- **Entrypoint Convergence**: Removed left sidebar full-pane `/studio` (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`); `sidecar.json` declares ONLY `SIDECAR_UI_ENTRYPOINT_AUX_PANE` at `/`.
+- **Top-Right `···` (More actions) Button on `2.37.0`**:
+  - Exact selector: `button[data-testid="titlebar-more-actions"]` (`aria-label="More actions"`, `aria-haspopup="menu"`), nested under `div[data-testid="pane-titlebar-toolbar"]` inside `div[data-testid="aux-pane-split"]`.
+  - Adjacent toolbar buttons: `button[data-testid="toggle-overview-panel"]` and `button[data-testid="toggle-aux-sidebar"]`.
+  - **Decoy Guard**: Floating `div[data-testid="overview-panel"]` also contains `"Plugins"` text; automated menu clicks must scope strictly to opened Base UI `[role="menu"]` portals and exclude `[data-testid="overview-panel"]` and `[data-testid="conversation-view"]`.
+- **Composer Footer & Conversation View**:
+  - `.agy-composer-footer` and `[data-testid="conversation-view"][data-cascade-id]` remain identical on `2.37.0`.
+  - Sidecar iframes render as `iframe[data-testid="sidecar-iframe"]` with `src="plugin://<plugin>--<sidecar>-<port>/?token=...&conversationId=<uuid>"`.

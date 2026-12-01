@@ -8,10 +8,12 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeLanguage } from '../../core/i18n.mjs';
 import { resolveAppDataDir } from '../../core/paths.mjs';
 import { buildHostPillScript } from './host_pill_script.mjs';
 
 const DEFAULT_FALLBACK_CDP_PORT = 9339;
+const DEFAULT_CDP_PROBE_TIMEOUT_MS = 600;
 const DEFAULT_REATTACH_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
 const DEFAULT_INTENT_TTL_MS = 20_000;
@@ -123,27 +125,43 @@ export function discoverHubPorts(env = process.env) {
   return ports;
 }
 
-function getDefaultDevToolsActivePortFiles(env = process.env) {
+export function getDefaultDevToolsActivePortFiles(env = process.env, platform = process.platform) {
   const files = [];
-  const explicitFile = String(env?.AGY_BROWSER_ACTIVE_PORT_FILE || '').trim();
-  if (explicitFile) files.push(explicitFile);
+  const seen = new Set();
+  const pathImpl = platform === 'win32' ? path.win32 : platform === process.platform ? path : path.posix;
+  const pushUnique = (p) => {
+    const clean = String(p || '').trim();
+    if (!clean) return;
+    const key = platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(key)) return;
+    seen.add(key);
+    files.push(clean);
+  };
 
-  const home = env?.HOME || os.homedir();
-  if (process.platform === 'win32') {
-    const roaming = env?.APPDATA || path.join(home, 'AppData', 'Roaming');
-    files.push(path.join(roaming, 'Antigravity', 'DevToolsActivePort'));
-    files.push(path.join(roaming, 'antigravity', 'DevToolsActivePort'));
-  } else if (process.platform === 'darwin') {
-    files.push(path.join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
-    files.push(path.join(home, 'Library', 'Application Support', 'antigravity', 'DevToolsActivePort'));
+  const explicitFile = String(env?.AGY_BROWSER_ACTIVE_PORT_FILE || '').trim();
+  if (explicitFile) pushUnique(explicitFile);
+
+  const home = env?.HOME || env?.USERPROFILE || os.homedir();
+  if (platform === 'win32') {
+    const localAppData = env?.LOCALAPPDATA || pathImpl.join(home, 'AppData', 'Local');
+    const roaming = env?.APPDATA || pathImpl.join(home, 'AppData', 'Roaming');
+    pushUnique(pathImpl.join(localAppData, 'Antigravity', 'User Data', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(localAppData, 'antigravity', 'User Data', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(localAppData, 'Antigravity', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(roaming, 'Antigravity', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(roaming, 'antigravity', 'DevToolsActivePort'));
+  } else if (platform === 'darwin') {
+    pushUnique(pathImpl.join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(home, 'Library', 'Application Support', 'antigravity', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(home, 'Library', 'Application Support', 'Antigravity', 'User Data', 'DevToolsActivePort'));
   } else {
-    const xdg = env?.XDG_CONFIG_HOME || path.join(home, '.config');
-    files.push(path.join(xdg, 'Antigravity', 'DevToolsActivePort'));
-    files.push(path.join(xdg, 'antigravity', 'DevToolsActivePort'));
-    const homeDotConfig = path.join(home, '.config');
-    if (path.resolve(homeDotConfig) !== path.resolve(xdg)) {
-      files.push(path.join(homeDotConfig, 'Antigravity', 'DevToolsActivePort'));
-      files.push(path.join(homeDotConfig, 'antigravity', 'DevToolsActivePort'));
+    const xdg = env?.XDG_CONFIG_HOME || pathImpl.join(home, '.config');
+    pushUnique(pathImpl.join(xdg, 'Antigravity', 'DevToolsActivePort'));
+    pushUnique(pathImpl.join(xdg, 'antigravity', 'DevToolsActivePort'));
+    const homeDotConfig = pathImpl.join(home, '.config');
+    if (pathImpl.resolve(homeDotConfig) !== pathImpl.resolve(xdg)) {
+      pushUnique(pathImpl.join(homeDotConfig, 'Antigravity', 'DevToolsActivePort'));
+      pushUnique(pathImpl.join(homeDotConfig, 'antigravity', 'DevToolsActivePort'));
     }
   }
   return files;
@@ -195,12 +213,16 @@ function httpGetJsonLoopback(port, pathname, timeoutMs = 1500, host = '127.0.0.1
 /**
  * Discover loopback CDP port in strict precedence order:
  * 1. `env.AGY_SOUL_CDP_PORT`
- * 2. `~/.config/Antigravity/DevToolsActivePort` (and platform equivalents)
- * 3. `~/.config/antigravity/DevToolsActivePort`
- * 4. Probe `127.0.0.1:9339` fallback
+ * 2. Platform `DevToolsActivePort` candidate files (probing each via fast loopback `/json/version` so stale files never block fallback)
+ * 3. Probe `127.0.0.1:9339` fallback
  *
  * @param {Record<string, string | undefined>} [env]
- * @param {{ devToolsPortFiles?: string[], probePort?: (port: number) => Promise<boolean> }} [opts]
+ * @param {{
+ *   devToolsPortFiles?: string[],
+ *   probePort?: (port: number) => Promise<boolean>,
+ *   probeTimeoutMs?: number,
+ *   platform?: string,
+ * }} [opts]
  * @returns {Promise<number | null>}
  */
 export async function discoverCdpPort(env = process.env, opts = {}) {
@@ -209,27 +231,49 @@ export async function discoverCdpPort(env = process.env, opts = {}) {
     return Number(envPortRaw);
   }
 
-  const files = Array.isArray(opts.devToolsPortFiles)
-    ? opts.devToolsPortFiles
-    : getDefaultDevToolsActivePortFiles(env);
-  for (const file of files) {
-    const port = readPortFromDevToolsFile(file);
-    if (port) return port;
-  }
+  const probeTimeoutMs =
+    Number.isInteger(opts.probeTimeoutMs) && opts.probeTimeoutMs >= 50
+      ? opts.probeTimeoutMs
+      : DEFAULT_CDP_PROBE_TIMEOUT_MS;
 
   const probe =
     typeof opts.probePort === 'function'
       ? opts.probePort
       : async (port) => {
           try {
-            await httpGetJsonLoopback(port, '/json/version', 750, '127.0.0.1');
+            await httpGetJsonLoopback(port, '/json/version', probeTimeoutMs, '127.0.0.1');
             return true;
           } catch {
             return false;
           }
         };
 
-  if (await probe(DEFAULT_FALLBACK_CDP_PORT)) {
+  const probedPorts = new Map();
+  const isPortLive = async (port) => {
+    if (!isValidPort(port)) return false;
+    const portNum = Number(port);
+    if (probedPorts.has(portNum)) return probedPorts.get(portNum);
+    let live = false;
+    try {
+      live = Boolean(await probe(portNum));
+    } catch {
+      live = false;
+    }
+    probedPorts.set(portNum, live);
+    return live;
+  };
+
+  const files = Array.isArray(opts.devToolsPortFiles)
+    ? opts.devToolsPortFiles
+    : getDefaultDevToolsActivePortFiles(env, opts.platform || process.platform);
+  for (const file of files) {
+    const port = readPortFromDevToolsFile(file);
+    if (port && (await isPortLive(port))) {
+      return port;
+    }
+  }
+
+  if (await isPortLive(DEFAULT_FALLBACK_CDP_PORT)) {
     return DEFAULT_FALLBACK_CDP_PORT;
   }
   return null;
@@ -656,7 +700,7 @@ function compactCardForPill(card) {
   };
 }
 
-function buildCompactStateSnapshot(snapshot) {
+function buildCompactStateSnapshot(snapshot, fallbackRevision = 0) {
   const resolved = snapshot?.resolved
     ? {
         active: Boolean(snapshot.resolved.active),
@@ -668,15 +712,48 @@ function buildCompactStateSnapshot(snapshot) {
         mode: snapshot.resolved.mode === 'immersive' ? 'immersive' : 'companion',
         source: String(snapshot.resolved.source || 'none'),
         sources: snapshot.resolved.sources || { character: 'none', user: 'none', mode: 'none' },
+        isDraft: Boolean(snapshot.resolved.isDraft),
+        draftToken: String(snapshot.resolved.draftToken || ''),
         character: compactCardForPill(snapshot.resolved.character),
         user: compactCardForPill(snapshot.resolved.user),
       }
     : null;
 
+  const stateRevision =
+    Number.isInteger(snapshot?.stateRevision) && snapshot.stateRevision >= 0
+      ? snapshot.stateRevision
+      : Number.isInteger(fallbackRevision) && fallbackRevision >= 0
+        ? fallbackRevision
+        : 0;
+
+  const pendingDraft =
+    snapshot?.pendingDraft !== undefined
+      ? snapshot.pendingDraft
+      : (snapshot?.bindings?.pendingDraft ?? null);
+  const isDraft = Boolean(
+    snapshot?.isDraft !== undefined ? snapshot.isDraft : resolved?.isDraft,
+  );
+  const hostCompat =
+    snapshot?.hostCompat && typeof snapshot.hostCompat === 'object'
+      ? { ...snapshot.hostCompat }
+      : null;
+  const rawLanguage =
+    typeof snapshot?.settings?.language === 'string' && snapshot.settings.language.trim()
+      ? snapshot.settings.language.trim()
+      : typeof snapshot?.language === 'string' && snapshot.language.trim()
+        ? snapshot.language.trim()
+        : '';
+  const language = normalizeLanguage(rawLanguage);
+
   return {
     ok: true,
+    stateRevision,
+    language,
     conversationId: String(snapshot?.conversationId || ''),
     workspacePath: String(snapshot?.workspacePath || ''),
+    isDraft,
+    pendingDraft,
+    hostCompat,
     resolved,
     favorites: Array.isArray(snapshot?.favorites) ? snapshot.favorites : [],
     cards: {
@@ -687,7 +764,14 @@ function buildCompactStateSnapshot(snapshot) {
         ? snapshot.cards.users.map(compactCardForPill).filter(Boolean)
         : [],
     },
-    bindings: snapshot?.bindings || { version: 1, global: {}, workspaces: {}, conversations: {}, favorites: [] },
+    bindings: snapshot?.bindings || {
+      version: 1,
+      global: {},
+      workspaces: {},
+      conversations: {},
+      favorites: [],
+      pendingDraft: null,
+    },
     memorySummary: snapshot?.memorySummary || { enabled: false, pendingReflection: false },
   };
 }
@@ -773,14 +857,33 @@ export function createPillBridge({
   let lastError = '';
   let lastAttachAt = null;
   let lastTargetWsUrls = [];
+  let stateNotifyCount = 0;
 
   let reattachTimer = null;
   let heartbeatTimer = null;
   let attachInFlight = null;
   let pendingIntent = null; // { intent, expiresAt }
 
+  /** @type {Set<string>} */
+  const attachedTargetIds = new Set();
+  /** @type {Map<string, string>} */
+  const attachedTargetWsById = new Map();
+
   /** @type {Set<http.ServerResponse>} */
   const sseClients = new Set();
+
+  function getTargetKey(target) {
+    return String(target?.id || target?.webSocketDebuggerUrl || '').trim();
+  }
+
+  function getControllerRevision() {
+    try {
+      const rev = controller?.getStateRevision?.();
+      return Number.isInteger(rev) && rev >= 0 ? rev : 0;
+    } catch {
+      return 0;
+    }
+  }
 
   function getStatus() {
     return {
@@ -898,38 +1001,188 @@ export function createPillBridge({
         conversationId: data.conversationId ?? '',
         workspacePath: data.workspacePath || '',
       });
-      return { status: 200, json: buildCompactStateSnapshot(snapshot) };
+      return { status: 200, json: buildCompactStateSnapshot(snapshot, getControllerRevision()) };
     }
 
     if (action === 'binding.set') {
       if (!controller || typeof controller.dispatchPost !== 'function') {
         return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
       }
-      const res = await controller.dispatchPost('/api/binding/set', data);
+      const rawScope = typeof data.scope === 'string' ? data.scope.trim() : '';
+      if (rawScope === 'global' || rawScope === 'workspace' || rawScope !== 'conversation') {
+        return {
+          status: 400,
+          json: {
+            ok: false,
+            code: 'SCOPE_FORBIDDEN',
+            error: 'Pill only modifies current conversation scope',
+          },
+        };
+      }
+      const convId = typeof data.conversationId === 'string' ? data.conversationId.trim() : '';
+      if (!convId) {
+        return {
+          status: 400,
+          json: {
+            ok: false,
+            code: 'CONVERSATION_REQUIRED',
+            error: 'conversationId is required for conversation scope',
+          },
+        };
+      }
+      const res = await controller.dispatchPost('/api/binding/set', {
+        ...data,
+        scope: 'conversation',
+        conversationId: convId,
+      });
       if (res.status === 200) {
         notifyStateChanged({
           action: 'binding.set',
-          conversationId: typeof data.conversationId === 'string' ? data.conversationId : '',
+          conversationId: convId,
         });
-        return { status: 200, json: buildCompactStateSnapshot(res.json) };
+        return { status: 200, json: buildCompactStateSnapshot(res.json, getControllerRevision()) };
       }
       return { status: res.status || 400, json: res.json || { ok: false, error: 'binding.set failed' } };
+    }
+
+    if (action === 'draft.set') {
+      if (!controller || typeof controller.dispatchPost !== 'function') {
+        return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
+      }
+      const res = await controller.dispatchPost('/api/draft/set', data);
+      if (res.status === 200) {
+        notifyStateChanged({
+          action: 'draft.set',
+          conversationId: '',
+        });
+        return { status: 200, json: buildCompactStateSnapshot(res.json, getControllerRevision()) };
+      }
+      return { status: res.status || 400, json: res.json || { ok: false, error: 'draft.set failed' } };
+    }
+
+    if (action === 'draft.clear') {
+      if (!controller || typeof controller.dispatchPost !== 'function') {
+        return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
+      }
+      const res = await controller.dispatchPost('/api/draft/clear', data);
+      if (res.status === 200) {
+        notifyStateChanged({
+          action: 'draft.clear',
+          conversationId: '',
+        });
+        return { status: 200, json: buildCompactStateSnapshot(res.json, getControllerRevision()) };
+      }
+      return { status: res.status || 400, json: res.json || { ok: false, error: 'draft.clear failed' } };
+    }
+
+    if (action === 'draft.claim') {
+      if (!controller || typeof controller.dispatchPost !== 'function') {
+        return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
+      }
+      const convId = typeof data.conversationId === 'string' ? data.conversationId.trim() : '';
+      if (!convId) {
+        return {
+          status: 400,
+          json: {
+            ok: false,
+            code: 'CONVERSATION_REQUIRED',
+            error: 'conversationId is required for draft.claim',
+          },
+        };
+      }
+      const res = await controller.dispatchPost('/api/draft/claim', {
+        ...data,
+        conversationId: convId,
+      });
+      if (res.status === 200) {
+        notifyStateChanged({
+          action: 'draft.claim',
+          conversationId: convId,
+        });
+        const compact = buildCompactStateSnapshot(res.json, getControllerRevision());
+        return {
+          status: 200,
+          json: {
+            ...compact,
+            ...(typeof res.json?.claimed === 'boolean' ? { claimed: res.json.claimed } : {}),
+          },
+        };
+      }
+      return { status: res.status || 400, json: res.json || { ok: false, error: 'draft.claim failed' } };
     }
 
     if (action === 'favorites.apply') {
       if (!controller || typeof controller.dispatchPost !== 'function') {
         return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
       }
+      const rawScope = typeof data.scope === 'string' ? data.scope.trim() : '';
+      if (
+        rawScope === 'global' ||
+        rawScope === 'workspace' ||
+        (rawScope && rawScope !== 'conversation' && rawScope !== 'draft')
+      ) {
+        return {
+          status: 400,
+          json: {
+            ok: false,
+            code: 'SCOPE_FORBIDDEN',
+            error: 'Pill only modifies current conversation scope',
+          },
+        };
+      }
+      const convId = typeof data.conversationId === 'string' ? data.conversationId.trim() : '';
+      if (rawScope === 'draft' || !convId) {
+        if (typeof controller.buildBootstrapSnapshot !== 'function') {
+          return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
+        }
+        const targetId = String(data.id || data.favorite?.id || '').trim();
+        const snap = controller.buildBootstrapSnapshot({
+          conversationId: '',
+          workspacePath: data.workspacePath || '',
+        });
+        const favs = Array.isArray(snap?.favorites) ? snap.favorites : [];
+        const found = favs.find((f) => f && f.id === targetId);
+        if (!found) {
+          return {
+            status: 404,
+            json: {
+              ok: false,
+              code: 'FAVORITE_NOT_FOUND',
+              error: `Favorite not found: ${targetId}`,
+            },
+          };
+        }
+        const res = await controller.dispatchPost('/api/draft/set', {
+          workspacePath: data.workspacePath || '',
+          patch: {
+            characterId: found.characterId ?? null,
+            userId: found.userId ?? null,
+            mode: found.mode ?? null,
+          },
+        });
+        if (res.status === 200) {
+          notifyStateChanged({
+            action: 'favorites.apply',
+            scope: 'draft',
+            conversationId: '',
+          });
+          return { status: 200, json: buildCompactStateSnapshot(res.json, getControllerRevision()) };
+        }
+        return { status: res.status || 400, json: res.json || { ok: false, error: 'favorites.apply failed' } };
+      }
+
       const res = await controller.dispatchPost('/api/favorites/save', {
         ...data,
+        scope: 'conversation',
+        conversationId: convId,
         action: 'apply',
       });
       if (res.status === 200) {
         notifyStateChanged({
           action: 'favorites.apply',
-          conversationId: typeof data.conversationId === 'string' ? data.conversationId : '',
+          conversationId: convId,
         });
-        return { status: 200, json: buildCompactStateSnapshot(res.json) };
+        return { status: 200, json: buildCompactStateSnapshot(res.json, getControllerRevision()) };
       }
       return { status: res.status || 400, json: res.json || { ok: false, error: 'favorites.apply failed' } };
     }
@@ -944,7 +1197,7 @@ export function createPillBridge({
           action: 'conversation.reanchor',
           conversationId: typeof data.conversationId === 'string' ? data.conversationId : '',
         });
-        const compact = buildCompactStateSnapshot(res.json);
+        const compact = buildCompactStateSnapshot(res.json, getControllerRevision());
         return {
           status: 200,
           json: {
@@ -954,6 +1207,51 @@ export function createPillBridge({
         };
       }
       return { status: res.status || 400, json: res.json || { ok: false, error: 'conversation.reanchor failed' } };
+    }
+
+    if (action === 'settings.setLanguage') {
+      if (!controller || typeof controller.dispatchPost !== 'function') {
+        return { status: 500, json: { ok: false, error: 'Controller unavailable', code: 'INTERNAL_ERROR' } };
+      }
+      const rawLang = typeof data.language === 'string' ? data.language.trim() : '';
+      if (!rawLang) {
+        return {
+          status: 400,
+          json: {
+            ok: false,
+            code: 'INVALID_LANGUAGE',
+            error: 'language string is required',
+          },
+        };
+      }
+      const language = normalizeLanguage(rawLang);
+      const res = await controller.dispatchPost('/api/settings/save', {
+        patch: { language },
+      });
+      if (res.status === 200) {
+        notifyStateChanged({
+          action: 'settings.setLanguage',
+          language,
+        });
+        const convId = typeof data.conversationId === 'string' ? data.conversationId.trim() : '';
+        const wsPath = typeof data.workspacePath === 'string' ? data.workspacePath.trim() : '';
+        if (typeof controller.buildBootstrapSnapshot === 'function') {
+          const snapshot = controller.buildBootstrapSnapshot({
+            conversationId: convId,
+            workspacePath: wsPath,
+          });
+          return { status: 200, json: buildCompactStateSnapshot(snapshot, getControllerRevision()) };
+        }
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            stateRevision: getControllerRevision(),
+            language,
+          },
+        };
+      }
+      return { status: res.status || 400, json: res.json || { ok: false, error: 'settings.setLanguage failed' } };
     }
 
     if (action === 'studio.intent') {

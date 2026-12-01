@@ -1,6 +1,6 @@
 # `agy-soul` · Soul Studio 灵魂人格插件
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.5-brightgreen.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-orange.svg)](#核心特性)
@@ -22,7 +22,7 @@
 | **表里分层代码护盾** | 默认 `companion`（伴生模式）：对话口吻鲜活有性格，但写入源码、注释、技术文档、Git Commit、命令行与工具参数时 100% 专业干净、零角色污染；另提供 `immersive`（沉浸扮演模式）。 |
 | **时间与久别重逢低语** | 完整注入时顺带附着本地时段语境；同一对话静默超过阈值（默认 4 小时）后附带 1 行轻柔重逢低语，绝不参与配置指纹计算。 |
 | **三层纯 Markdown 记忆手账** | 跨角色共享的用户基础事实 + 按「角色 × 用户」隔离的核心印象与第一人称角色日记本；内置硬字符预算裁剪、关键词单次去重闪回、`Stop` Hook 零卡顿反思提醒与 `memory-cli.mjs`，**无需任何第三方 LLM API Key**。 |
-| **三入口工作台体验** | 原生支持**左侧导航栏 Plugins 全屏工作台（`/studio`）**、**右侧 Aux Pane 面板（`/`）**、聊天区胶囊 `[Soul Studio](sidecar://agy-soul/soul_studio/)`，并提供可选的**对话框底部状态栏快捷切换胶囊**。 |
+| **双入口实时协同** | 收敛为**右侧半屏 Aux Pane（`/`）**（支持 2.37.0 右上角 `··· → Plugins`、2.36.0 右侧 `+` 及聊天胶囊 `[Soul Studio](sidecar://agy-soul/soul_studio/)`）与可选的**对话框底部状态栏小胶囊**；小胶囊严格锁定当前会话（含新对话首条前预选草稿）并与半屏双向实时同步，面板内置一键检查更新与自动升级。 |
 
 ---
 
@@ -30,7 +30,7 @@
 
 ### 1. 支持环境
 
-- **宿主应用**：Google Antigravity（实测基线：`hub-2.36.0` / `agy 1.5.17`）。
+- **宿主应用**：Google Antigravity（全面兼容 **`2.37.0`** 与 **`2.36.0`**；内置宿主版本自动护盾，在 `2.37.0` 上自动降级为原生折叠块以绕开 `metadata` 缺陷，在 `2.36.x` 上保留行内轻徽章能力）。
 - **Node.js**：`>= 22.5`（依赖内置 `node:sqlite` 与 `node:test`，推荐使用 **Node.js `v24+`**；项目本身零第三方 npm 包）。
 - **操作系统**：Linux / macOS / Windows。
   - **统一用户数据目录**：全平台默认位于 `~/.gemini/config/agy-soul/`（可通过环境变量 `AGY_SOUL_DATA_DIR` 覆盖为任意路径）。
@@ -50,8 +50,8 @@
 
 | 能力层级 | 包含功能 | 侵入性与运行依赖 | 不可用时的表现 |
 | :--- | :--- | :--- | :--- |
-| **原生核心能力**<br>（开箱即用） | `PreInvocation` 差分注入、`Stop` 反思提醒、表里分层护盾、时间重逢低语、子代理守卫、右侧 Aux Pane 面板、左侧导航栏 **Plugins → Soul Studio** 全屏工作台、聊天区 `[Soul Studio](sidecar://agy-soul/soul_studio/)` 胶囊、记忆手账与 `memory-cli.mjs` | **100% 零 DOM / CDP 侵入**，仅使用 Antigravity 官方 Hooks + Sidecar 机制 | 无需额外条件，安装启用即可完整使用 |
-| **对话框底部状态栏胶囊**<br>（实验性可选增强） | 通过 Shadow DOM 在输入框底部状态栏（`.agy-composer-footer`）渲染人格状态胶囊与快捷浮层：实时追踪当前对话 `[data-cascade-id]`、一键切换常用搭配/角色卡/用户卡/模式/暂停/巩固灵魂、深链直达工作台新建或编辑卡片 | 采用 **Zero-Enable Ephemeral CDP + 本机回环 HTTP/SSE 桥接**；依赖宿主启用 `DevToolsActivePort` 或 `--remote-debugging-port`。**绝不修改 `app.asar`**、**不常驻占用 CDP WebSocket**、**不启用 `Runtime.enable`/`Page.enable`** | 未检测到 CDP 时自动 **Fail-Open 静默待机**，零报错、不影响任何原生能力；亦可在 Soul Studio「设置」中随时一键关闭并彻底卸载 DOM |
+| **原生核心能力**<br>（开箱即用） | `PreInvocation` 差分注入（含 2.37.0 版本护盾与老会话自愈）、`Stop` 反思提醒、表里分层护盾、时间重逢低语、子代理守卫、右侧半屏 Aux Pane 面板（`/`，右上角 `··· → Plugins` / 2.36 右侧 `+` / 聊天区 `[Soul Studio](sidecar://agy-soul/soul_studio/)`）、记忆手账、`memory-cli.mjs` 与面板一键检查/自动更新 | **100% 零 DOM / CDP 侵入**，仅使用 Antigravity 官方 Hooks + Sidecar 机制 | 无需额外条件，安装启用即可完整使用 |
+| **对话框底部状态栏胶囊**<br>（实验性可选增强） | 通过 Shadow DOM 在输入框底部状态栏（`.agy-composer-footer`）渲染当前会话人格状态胶囊与快捷浮层：实时追踪 `[data-cascade-id]`、一键切换当前对话常用搭配/角色卡/用户卡/模式/暂停/巩固灵魂、支持新对话发送首条消息前预选人格（不污染项目/全局默认），并可一键唤起半屏面板直达编辑/新建卡 | 采用 **Zero-Enable Ephemeral CDP + 本机回环 HTTP/SSE 桥接**；依赖宿主启用 `DevToolsActivePort` 或 `--remote-debugging-port`。**绝不修改 `app.asar`**、**不常驻占用 CDP WebSocket**、**不启用 `Runtime.enable`/`Page.enable`** | 未检测到 CDP 时自动 **Fail-Open 静默待机**，零报错、不影响任何原生能力；亦可在 Soul Studio「设置」中随时一键关闭并彻底卸载 DOM |
 
 ### 4. 不适用与设计边界
 
@@ -63,38 +63,37 @@
 
 ## 快速安装、升级与卸载
 
+`agy-soul` 采用**纯拷贝安装（Pure Copy）**到 `~/.gemini/config/plugins/agy-soul`，安装完成后无需保留源码目录，并支持在半屏面板内一键检查并自动升级到最新上游版本。
+
 ### 方式一：通过 Git 克隆安装（推荐）
 
 ```bash
 git clone https://github.com/SparkBubble/agy-soul.git
 cd agy-soul
 
-# 1. 符号链接安装到 ~/.gemini/config/plugins/agy-soul（默认，便于后续 git pull 升级）
-node scripts/install.mjs --link
+# 1. 纯拷贝运行时文件安装到 ~/.gemini/config/plugins/agy-soul（默认即纯拷贝，等同 --copy）
+node scripts/install.mjs
 
-# 2. 或拷贝运行时文件安装（无需保留源码目录时适用）
-node scripts/install.mjs --copy
-
-# 3. 查看当前安装与用户数据目录状态
+# 2. 查看当前安装与用户数据目录状态
 node scripts/install.mjs --status
 ```
 
 ### 方式二：下载 Release 压缩包安装
 
-1. 从 [GitHub Releases](https://github.com/SparkBubble/agy-soul/releases) 下载 `agy-soul` `v0.1.0` 压缩包并解压。
+1. 从 [GitHub Releases](https://github.com/SparkBubble/agy-soul/releases) 下载最新 `agy-soul` 压缩包并解压。
 2. 在解压后的目录中执行：
 
 ```bash
 node scripts/install.mjs --copy
 ```
 
-> 可选参数：可通过 `--plugins-dir <path>` 指定自定义插件安装目录（默认为 `~/.gemini/config/plugins`）；若目标路径已存在非 `agy-soul` 同名目录/文件，脚本会安全中止，确认覆盖需显式追加 `--force`。
+> 可选参数：可通过 `--plugins-dir <path>` 指定自定义插件安装目录（默认为 `~/.gemini/config/plugins`）；若目标路径已存在旧版符号链接安装，重装时会自动迁移为纯拷贝目录；若目标路径已存在非 `agy-soul` 同名目录/文件，脚本会安全中止，确认覆盖需显式追加 `--force`。
 
 ### 升级与热重载
 
-- **使用 `--link` 安装**：在仓库目录执行 `git pull` 即可更新源码。
-- **使用 `--copy` 安装**：拉取或下载新版本后重新执行 `node scripts/install.mjs --copy`。
-- **热重载生效**：更新代码后，在 Antigravity 的 **Plugins Manager**（或点击 `[agy-soul](customization://agy-soul)`）将 `agy-soul` **关闭再重新启用一次**，即可热重载 Sidecar 后端与前端页面，Hook 会在下一个新回合自动加载新代码，**无需重启 Antigravity**。
+- **面板内一键升级（推荐）**：点击半屏 **Soul Studio** 顶栏更新按钮或在「设置」中点击「检查更新」，检测到新版本后可一键下载、校验并自动替换插件运行时文件（零触碰 `~/.gemini/config/agy-soul/` 用户数据），随后自动热重启 Sidecar。
+- **手动命令行升级**：拉取或下载新版本后重新执行 `node scripts/install.mjs --copy`。
+- **手动热重载（可选）**：若通过命令行手动覆盖了插件文件，在 Antigravity 的 **Plugins Manager**（或点击 `[agy-soul](customization://agy-soul)`）将 `agy-soul` **关闭再重新启用一次**，即可热重载 Sidecar 后端与前端页面，Hook 会在下一个新回合自动加载新代码，**无需重启 Antigravity**。
 
 ### 卸载
 
@@ -114,12 +113,11 @@ node scripts/install.mjs --uninstall
    - 用户卡：`users/example-user.md`（`示例用户`）
 
    你可以直接编辑、克隆或删除它们；删掉后受 `settings.json` 中的 `seededExamples: true` 保护，**不会再次自动重生**。
-2. **打开 Soul Studio 的三种方式**
-   - **左侧导航栏全屏工作台**：点击 Antigravity 左侧边栏 **Plugins → Soul Studio**（宽屏视图 `/studio`），适合编辑卡片、管理头像与翻阅记忆手账。
-   - **右侧 Aux Pane 辅助栏**：在对话中输入「打开 Soul Studio 灵魂人格面板」，或点击回复中的 [Soul Studio](sidecar://agy-soul/soul_studio/) 胶囊，随活动对话实时同步。
-   - **对话框底部状态栏胶囊**（若宿主已开启 CDP）：直接点击输入框底部的状态胶囊，在弹出菜单中一键切换常用搭配、角色卡、用户卡、伴生/沉浸模式、暂停（OOC）、巩固灵魂，或点击新建/编辑深链直达工作台。
-3. **作用域三态继承与常用搭配**
-   - 在「装配」页按 `当前对话` / `当前项目` / `全局默认` 分别绑定角色卡与用户卡；每项都可设为 `继承上级`、`无卡原版` 或具体卡片。
+2. **打开 Soul Studio 的两种入口**
+   - **右侧半屏 Aux Pane（`/`，唯一权威面板）**：在 Antigravity `2.37.0+` 点击会话右上角 `··· → Plugins → Soul Studio`（`2.36.x` 点击右侧面板 `+ → Soul Studio`），或在对话中输入「打开 Soul Studio 灵魂人格面板」并点击回复中的 [Soul Studio](sidecar://agy-soul/soul_studio/) 胶囊；适合编辑卡片、配置当前对话/当前项目/全局默认作用域、翻阅记忆手账与检查更新。
+   - **对话框底部状态栏小胶囊**（若宿主已开启 CDP）：直接点击输入框底部的状态胶囊，在弹出菜单中一键切换**当前对话**的常用搭配、角色卡、用户卡、伴生/沉浸模式、暂停（OOC）、巩固灵魂，或在新对话发送首条消息前预选人格（不污染项目/全局默认），也可一键展开半屏面板直达编辑/新建卡片。小胶囊与半屏面板通过 `stateRevision` + SSE 严格双向实时同步。
+3. **作用域三态继承、独立扮演模式与常用搭配**
+   - 顶栏状态卡始终对应**当前对话**（或新对话预选草稿），与状态栏小胶囊一一镜像；下方「装配」页按 `当前对话` / `当前项目` / `全局默认` 分别提供卡片与**扮演模式**三态选择（`继承上级` / `无卡原版` / 指定卡片或模式）。
    - 将常用组合星标收藏（最多 12 组），随时一键切换双卡与工作模式。
    - 顶部实时显示估算 Token 体量与完整灵魂包预览；临时需要原版中立回复可一键 **暂停（OOC）**；长对话若感觉角色声线变淡，可点击 **巩固灵魂** 在下一轮触发完整重注。
 4. **记忆手账与对话中自然记事**
@@ -220,7 +218,8 @@ updatedAt: "2026-11-29T00:00:00.000Z"
 │       ├── core.md                      # 角色 × 用户隔离的核心印象与约定
 │       └── journal.md                   # 角色第一人称日记流
 ├── runtime/<convId>.json                # 每会话 Hook 独占运行时状态（自动保留最近 200 条）
-├── bindings.json                        # 三级作用域绑定与常用搭配收藏（仅 UI/CLI 写）
+├── host-env.json                        # Sidecar 探测写入的宿主版本兼容缓存（Hook 只读）
+├── bindings.json                        # 三级作用域绑定、新对话预选草稿与常用搭配收藏（仅 UI/CLI 写）
 └── settings.json                        # 插件偏好设置
 ```
 
@@ -235,25 +234,27 @@ agy-soul/
 │   ├── paths.mjs                        # 数据目录、ID/路径白名单与 SQLite 路径解析
 │   ├── atomic-fs.mjs                    # 同目录临时文件原子写入与防目录穿越校验
 │   ├── yaml-md.mjs                      # 防截断纯 Markdown + 安全 YAML Frontmatter 解析器
-│   ├── store.mjs                        # 卡片/关系/头像/绑定/设置/运行时读写与首次播种
-│   ├── resolver.mjs                     # 三级三态继承解析与内容 SHA-256 指纹
+│   ├── host-compat.mjs                  # 宿主版本探测、2.37.0 metadata 护盾与版本缓存
+│   ├── updater.mjs                      # 零依赖上游 GitHub Release 检查与原子自更新
+│   ├── store.mjs                        # 卡片/关系/头像/绑定/预选草稿/设置/运行时读写与首次播种
+│   ├── resolver.mjs                     # 三级三态继承（含新对话草稿）解析与内容 SHA-256 指纹
 │   ├── temporal.mjs                     # 本地时段与久别重逢低语生成
 │   ├── compiler.mjs                     # 灵魂包编译、表里分层护盾、宏替换与 Token 估算
 │   ├── memory.mjs                       # 三层记忆读写、预算裁剪与单次关键词闪回
-│   └── i18n.mjs                         # 简体中文词典
+│   └── i18n.mjs                         # 中英双语词典（默认 en / zh-CN）
 ├── hooks/
-│   ├── inject.mjs                       # PreInvocation 差分注入状态机
+│   ├── inject.mjs                       # PreInvocation 差分注入状态机（含 2.37.0 护盾与自愈）
 │   └── reflect-signal.mjs               # Stop 极速非阻塞反思计数器
 ├── sidecars/soul_studio/
-│   ├── sidecar.json                     # Aux Pane (/) + Left Sidebar (/studio) 视图声明
-│   ├── main.mjs                         # Sidecar 服务、Token 鉴权与 /api/* 业务接口
+│   ├── sidecar.json                     # 右侧半屏 Aux Pane (/) 视图声明
+│   ├── main.mjs                         # Sidecar 服务、Token 鉴权、stateRevision 同步与 /api/* 业务接口
 │   ├── host_bridge.mjs                  # 异步 /_sidecar/* 桥接与 EPIPE 守卫
 │   ├── cdp_pill_bridge.mjs              # 可选 Zero-Enable Ephemeral CDP + 回环 HTTP/SSE 桥
 │   ├── host_pill_script.mjs             # 宿主 .agy-composer-footer Shadow DOM 胶囊脚本
 │   └── web/                             # 零打包原生前端（index.html / styles.css / app.mjs）
 ├── skills/soul/SKILL.md                 # 极薄 Skill（面板入口 / 卡片写作 / 记事 CLI）
 ├── scripts/
-│   ├── install.mjs                      # 本地安装 / 拷贝 / 状态查看 / 卸载脚本
+│   ├── install.mjs                      # 纯拷贝安装 / 状态查看 / 卸载脚本
 │   └── memory-cli.mjs                   # 零依赖记忆读写 CLI
 ├── test/                                # node:test 全自动单元测试套件
 └── docs/                                # 架构设计与平台实测笔记
@@ -294,7 +295,7 @@ agy plugin validate . --strict --json
 <details>
 <summary><strong>Q1：为什么对话框底部没有出现状态栏人格胶囊？</strong></summary>
 
-对话框底部状态栏胶囊属于实验性可选增强，依赖 Antigravity 宿主启用了 `DevToolsActivePort` 或 `--remote-debugging-port`（或手动设置 `AGY_SOUL_CDP_PORT`）。若宿主未开启远程调试端口，胶囊桥接会自动静默待机，**不影响任何原生功能**——你仍可通过左侧导航栏 **Plugins → Soul Studio** 或右侧 Aux Pane 完整使用全部能力。若宿主已开启 CDP，请同时检查 Soul Studio「设置」中的状态栏胶囊开关是否开启。
+对话框底部状态栏胶囊属于实验性可选增强，依赖 Antigravity 宿主启用了 `DevToolsActivePort` 或 `--remote-debugging-port`（或手动设置 `AGY_SOUL_CDP_PORT`）。若宿主未开启远程调试端口，胶囊桥接会自动静默待机，**不影响任何原生功能**——你仍可通过会话右上角 `··· → Plugins → Soul Studio`（2.36 点击右侧 `+`）或聊天区 `[Soul Studio](sidecar://agy-soul/soul_studio/)` 胶囊完整使用全部能力。若宿主已开启 CDP，请同时检查 Soul Studio「设置」中的状态栏胶囊开关是否开启。
 </details>
 
 <details>
@@ -306,7 +307,7 @@ agy plugin validate . --strict --json
 <details>
 <summary><strong>Q3：更新插件代码后，Soul Studio 界面或接口没有立刻生效？</strong></summary>
 
-Antigravity 会在启用插件时常驻运行 Sidecar 进程。通过 `git pull` 或 `--copy` 更新代码后，只需在 **Plugins Manager** 中将 `agy-soul` **关闭再重新启用一次**即可热重载 Sidecar，无需重启整个 Antigravity 客户端；Hook 脚本则会在下一个新对话回合自动读取最新代码。
+Antigravity 会在启用插件时常驻运行 Sidecar 进程。若通过半屏 Soul Studio 面板内的一键更新完成升级，Sidecar 会自动平滑重启；若通过命令行执行 `node scripts/install.mjs --copy` 手动更新，只需在 **Plugins Manager** 中将 `agy-soul` **关闭再重新启用一次**即可热重载 Sidecar，无需重启整个 Antigravity 客户端；Hook 脚本则会在下一个新对话回合自动读取最新代码。
 </details>
 
 <details>

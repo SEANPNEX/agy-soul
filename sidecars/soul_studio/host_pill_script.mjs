@@ -63,8 +63,14 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
 
   // Map<HTMLElement footer, { host, shadow, btn, view, primary, conversationId, snapshot, loading, reqSeq }>
   var mountedPills = new Map();
-  // Cache latest snapshot per conversationId (empty string = global/no-conv)
+  // Cache latest snapshot per conversationId (empty string = new-chat draft/no-conv)
   var snapshotCache = new Map();
+  // Track pending new-chat draft for auto-claim when '' -> newConvId
+  var lastPendingDraft = null;
+  var hadEmptyConvPane = false;
+  var knownConvIds = new Set();
+  var claimingDraftKey = '';
+  var activationInFlight = null;
 
   // Shared popover state
   var popoverHost = null;
@@ -114,25 +120,182 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     return AVATAR_URL_PREFIX + encodeURIComponent(f);
   }
 
-  function sourceLabel(source) {
-    if (source === 'conversation') return '本对话';
-    if (source === 'workspace') return '项目';
-    if (source === 'global') return '全局';
-    return '原版';
+  var I18N = {
+    'zh-CN': {
+      srcDraft: '新对话预选',
+      srcConv: '本对话',
+      srcWs: '继承项目',
+      srcGlobal: '继承全局',
+      srcNone: '原版',
+      vanillaAssistant: '原版助手',
+      vanillaShort: '原版',
+      badgeImmersive: '沉',
+      badgeCompanion: '伴',
+      pendingReflectAria: '有待记录的记忆反思',
+      tipPaused: '已暂停',
+      tipImmersive: '沉浸模式',
+      tipCompanion: '伴生模式',
+      tipSourcePrefix: '来源：',
+      tipReflect: '有待整理的记忆手账',
+      statusPaused: '已暂停 (OOC)',
+      statusImmersive: '沉浸扮演',
+      statusCompanion: '伴生工作',
+      reflectTag: '● 待反思',
+      btnImmersive: '🎭 沉浸',
+      btnCompanion: '🤝 伴生',
+      tipToCompanion: '切换为伴生工作模式',
+      tipToImmersive: '切换为沉浸扮演模式',
+      btnResume: '▶ 恢复',
+      btnPause: '⏸ 暂停',
+      tipResume: '恢复当前对话灵魂扮演',
+      tipPause: '临时暂停当前对话 (OOC)',
+      tipPauseDraft: '发送首条消息进入对话后可暂停',
+      btnReanchor: '🔄 巩固',
+      tipReanchor: '在下一轮重新注入完整灵魂包',
+      tipReanchorDraft: '发送首条消息进入对话后可巩固',
+      hintReanchored: '已安排下一轮重新巩固灵魂',
+      secFavorites: '⭐ 常用搭配',
+      favFallback: '常用搭配',
+      secCharacter: '角色卡',
+      scopeDraft: '新对话预选 · 仅作用于本次对话',
+      scopeConv: '作用：本对话',
+      secUser: '用户卡',
+      chipInherit: '↩ 继承上级',
+      chipVanilla: '✦ 无卡原版',
+      scopeNote: '项目/全局默认配置请在右侧半屏面板中修改',
+      errPrefix: '操作失败：',
+      errRetry: '请稍后重试',
+      tier3Hint: '已就绪：点击右上角 ··· → Plugins → Soul Studio（2.36 点击右侧 +）即可直达',
+      btnEditCard: '✏️ 编辑当前卡',
+      tipEditCard: '在右侧半屏面板中编辑当前生效卡片',
+      btnNewCard: '＋ 添加新卡',
+      tipNewCard: '在右侧半屏面板中创建新角色卡或用户卡',
+      btnSidePanel: '⚙ 半屏面板',
+      tipSidePanel: '打开右侧半屏 Soul Studio（管理项目默认、全局默认与完整记忆）',
+      tipLangToggle: '切换界面语言 (中/EN)',
+    },
+    en: {
+      srcDraft: 'New Chat Draft',
+      srcConv: 'This Chat',
+      srcWs: 'Workspace',
+      srcGlobal: 'Global',
+      srcNone: 'Vanilla',
+      vanillaAssistant: 'Vanilla Assistant',
+      vanillaShort: 'Vanilla',
+      badgeImmersive: 'Imm',
+      badgeCompanion: 'Cmp',
+      pendingReflectAria: 'Pending memory reflection',
+      tipPaused: 'Paused',
+      tipImmersive: 'Immersive mode',
+      tipCompanion: 'Companion mode',
+      tipSourcePrefix: 'Source: ',
+      tipReflect: 'Pending memory reflection',
+      statusPaused: 'Paused (OOC)',
+      statusImmersive: 'Immersive',
+      statusCompanion: 'Companion',
+      reflectTag: '● Reflect',
+      btnImmersive: '🎭 Immersive',
+      btnCompanion: '🤝 Companion',
+      tipToCompanion: 'Switch to Companion mode',
+      tipToImmersive: 'Switch to Immersive mode',
+      btnResume: '▶ Resume',
+      btnPause: '⏸ Pause',
+      tipResume: 'Resume persona for this chat',
+      tipPause: 'Pause persona for this chat (OOC)',
+      tipPauseDraft: 'Available after sending the first message',
+      btnReanchor: '🔄 Re-anchor',
+      tipReanchor: 'Re-inject full persona package on next turn',
+      tipReanchorDraft: 'Available after sending the first message',
+      hintReanchored: 'Scheduled full persona re-anchor for next turn',
+      secFavorites: '⭐ Favorites',
+      favFallback: 'Favorite',
+      secCharacter: 'Character',
+      scopeDraft: 'New Chat Draft · This chat only',
+      scopeConv: 'Scope: This chat',
+      secUser: 'User',
+      chipInherit: '↩ Inherit',
+      chipVanilla: '✦ Vanilla',
+      scopeNote: 'Edit workspace & global defaults in the side panel',
+      errPrefix: 'Action failed: ',
+      errRetry: 'Please try again',
+      tier3Hint: 'Ready: click ··· → Plugins → Soul Studio at top-right (or + on 2.36) to open',
+      btnEditCard: '✏️ Edit Card',
+      tipEditCard: 'Edit active card in the side panel',
+      btnNewCard: '＋ New Card',
+      tipNewCard: 'Create a new character or user card in the side panel',
+      btnSidePanel: '⚙ Side Panel',
+      tipSidePanel: 'Open Soul Studio side panel (workspace/global defaults & memory)',
+      tipLangToggle: 'Switch interface language (中/EN)',
+    },
+  };
+
+  function resolveLang(snap) {
+    var raw =
+      (snap && typeof snap.language === 'string' && snap.language) ||
+      (snap && snap.settings && typeof snap.settings.language === 'string' && snap.settings.language) ||
+      '';
+    var norm = String(raw || '').trim().toLowerCase();
+    if (norm === 'zh' || norm.indexOf('zh-') === 0 || norm.indexOf('zh_') === 0) {
+      return 'zh-CN';
+    }
+    return 'en';
   }
 
-  function buildPairTitle(resolved) {
-    if (!resolved) return '原版助手';
+  function tr(snap, key) {
+    var lang = resolveLang(snap);
+    var dict = I18N[lang] || I18N.en;
+    return dict[key] || I18N.en[key] || I18N['zh-CN'][key] || key;
+  }
+
+  function sourceLabel(source, snap) {
+    if (source === 'draft') return tr(snap, 'srcDraft');
+    if (source === 'conversation') return tr(snap, 'srcConv');
+    if (source === 'workspace') return tr(snap, 'srcWs');
+    if (source === 'global') return tr(snap, 'srcGlobal');
+    return tr(snap, 'srcNone');
+  }
+
+  function extractValidPendingDraft(snap) {
+    if (!snap || typeof snap !== 'object') return null;
+    var draft = Object.prototype.hasOwnProperty.call(snap, 'pendingDraft')
+      ? snap.pendingDraft
+      : (snap.bindings && snap.bindings.pendingDraft) || null;
+    if (!draft || typeof draft !== 'object') return null;
+    if (draft.expiresAt) {
+      var expTs = Date.parse(draft.expiresAt);
+      if (!isNaN(expTs) && expTs <= Date.now()) return null;
+    }
+    return draft;
+  }
+
+  function updateDraftTracker(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    var draft = extractValidPendingDraft(snap);
+    if (draft) {
+      lastPendingDraft = {
+        token: String(draft.token || ''),
+        workspacePath: String(draft.workspacePath || snap.workspacePath || ''),
+      };
+    } else if (
+      Object.prototype.hasOwnProperty.call(snap, 'pendingDraft') ||
+      (snap.bindings && Object.prototype.hasOwnProperty.call(snap.bindings, 'pendingDraft'))
+    ) {
+      lastPendingDraft = null;
+    }
+  }
+
+  function buildPairTitle(resolved, snap) {
+    if (!resolved) return tr(snap, 'vanillaAssistant');
     var charName = resolved.character && resolved.character.name ? String(resolved.character.name) : '';
     var userName = resolved.user && resolved.user.name ? String(resolved.user.name) : '';
     if (charName && userName) return charName + ' × ' + userName;
     if (charName) return charName;
     if (userName) return userName;
-    return '原版助手';
+    return tr(snap, 'vanillaAssistant');
   }
 
-  function buildCompactPillLabel(resolved) {
-    if (!resolved || (!resolved.active && !resolved.paused)) return '原版';
+  function buildCompactPillLabel(resolved, snap) {
+    if (!resolved || (!resolved.active && !resolved.paused)) return tr(snap, 'vanillaShort');
     var charName = resolved.character && resolved.character.name ? String(resolved.character.name).trim() : '';
     var userName = resolved.user && resolved.user.name ? String(resolved.user.name).trim() : '';
     if (charName && userName) {
@@ -141,7 +304,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     }
     if (charName) return charName;
     if (userName) return userName;
-    return '原版';
+    return tr(snap, 'vanillaShort');
   }
 
   function callRpc(action, payload) {
@@ -394,6 +557,28 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     '  color: var(--foreground, #e5e7eb);',
     '}',
     '.reflect-tag { color: #f59e0b; font-weight: 500; }',
+    '.lang-toggle-btn {',
+    '  appearance: none; box-sizing: border-box; flex-shrink: 0;',
+    '  display: inline-flex; align-items: center; gap: 1px;',
+    '  height: 22px; padding: 1px 2px; border-radius: 999px;',
+    '  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));',
+    '  background: var(--secondary, rgba(148, 163, 184, 0.14));',
+    '  color: var(--muted-foreground, #94a3b8);',
+    '  font-size: 10px; font-weight: 600; line-height: 1; cursor: pointer;',
+    '  transition: border-color 120ms ease, background-color 120ms ease;',
+    '}',
+    '.lang-toggle-btn:hover:not(:disabled) { border-color: var(--primary, #8b5cf6); }',
+    '.lang-toggle-btn:disabled { opacity: 0.45; cursor: not-allowed; }',
+    '.lang-seg {',
+    '  display: inline-flex; align-items: center; justify-content: center;',
+    '  padding: 2px 5px; border-radius: 999px;',
+    '  color: var(--muted-foreground, #94a3b8);',
+    '  transition: background-color 120ms ease, color 120ms ease;',
+    '}',
+    '.lang-seg.is-active {',
+    '  background: var(--primary, #8b5cf6); color: var(--primary-foreground, #ffffff); font-weight: 700;',
+    '}',
+    '.lang-sep { opacity: 0.45; font-size: 9px; padding: 0 1px; }',
     '.pop-quick-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }',
     '.act-btn {',
     '  appearance: none; box-sizing: border-box; flex: 1; min-width: 72px;',
@@ -439,6 +624,11 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     '  border: 1px solid color-mix(in srgb, var(--primary, #8b5cf6) 35%, transparent);',
     '  color: var(--foreground, #e5e7eb); font-size: 11px; line-height: 1.45;',
     '}',
+    '.pop-scope-note {',
+    '  padding: 5px 12px 6px; font-size: 10.5px; line-height: 1.35;',
+    '  color: var(--muted-foreground, #94a3b8);',
+    '  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.12));',
+    '}',
     '.pop-footer {',
     '  padding: 8px 10px; border-top: 1px solid var(--border, rgba(148, 163, 184, 0.18));',
     '  display: flex; align-items: center; gap: 6px;',
@@ -481,7 +671,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
 
     var labelEl = document.createElement('span');
     labelEl.className = 'pill-label';
-    labelEl.textContent = buildCompactPillLabel(resolved);
+    labelEl.textContent = buildCompactPillLabel(resolved, snap);
     btn.appendChild(labelEl);
 
     if (isPaused) {
@@ -492,22 +682,22 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     } else if (isActive) {
       var modeBadge = document.createElement('span');
       modeBadge.className = 'pill-badge';
-      modeBadge.textContent = isImmersive ? '沉' : '伴';
+      modeBadge.textContent = isImmersive ? tr(snap, 'badgeImmersive') : tr(snap, 'badgeCompanion');
       btn.appendChild(modeBadge);
     }
 
     if (mem && mem.pendingReflection) {
       var dot = document.createElement('span');
       dot.className = 'pill-dot';
-      dot.setAttribute('aria-label', '有待记录的记忆反思');
+      dot.setAttribute('aria-label', tr(snap, 'pendingReflectAria'));
       btn.appendChild(dot);
     }
 
-    var tipParts = ['agy-soul · ' + buildPairTitle(resolved)];
-    if (isPaused) tipParts.push('已暂停');
-    else if (isActive) tipParts.push(isImmersive ? '沉浸模式' : '伴生模式');
-    tipParts.push('来源：' + sourceLabel(resolved && resolved.source));
-    if (mem && mem.pendingReflection) tipParts.push('有待整理的记忆手账');
+    var tipParts = ['agy-soul · ' + buildPairTitle(resolved, snap)];
+    if (isPaused) tipParts.push(tr(snap, 'tipPaused'));
+    else if (isActive) tipParts.push(isImmersive ? tr(snap, 'tipImmersive') : tr(snap, 'tipCompanion'));
+    tipParts.push(tr(snap, 'tipSourcePrefix') + sourceLabel(resolved && resolved.source, snap));
+    if (mem && mem.pendingReflection) tipParts.push(tr(snap, 'tipReflect'));
     btn.title = tipParts.join(' · ');
   }
 
@@ -527,6 +717,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
         entry.loading = false;
         entry.snapshot = data;
         snapshotCache.set(convId, data);
+        updateDraftTracker(data);
         renderPillEntry(entry);
         if (popoverOpen && popoverAnchorPill === entry) {
           renderPopover();
@@ -536,6 +727,43 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       .catch(function () {
         if (entry.reqSeq === seq) entry.loading = false;
         return null;
+      });
+  }
+
+  function claimDraftForEntry(entry, newConvId, workspacePath) {
+    if (destroyed || !entry || !newConvId) return Promise.resolve(null);
+    var token = (lastPendingDraft && lastPendingDraft.token) || '';
+    var claimKey = newConvId + '::' + token;
+    if (claimingDraftKey === claimKey) return Promise.resolve(null);
+    claimingDraftKey = claimKey;
+    var seq = (entry.reqSeq || 0) + 1;
+    entry.reqSeq = seq;
+    entry.loading = true;
+    var ws = workspacePath || (lastPendingDraft && lastPendingDraft.workspacePath) || '';
+    return callRpc('draft.claim', {
+      conversationId: newConvId,
+      workspacePath: ws,
+    })
+      .then(function (data) {
+        if (claimingDraftKey === claimKey) claimingDraftKey = '';
+        if (destroyed || entry.reqSeq !== seq) return null;
+        entry.loading = false;
+        if (data && data.resolved) {
+          entry.snapshot = data;
+          snapshotCache.set(newConvId, data);
+          updateDraftTracker(data);
+          renderPillEntry(entry);
+          if (popoverOpen && popoverAnchorPill === entry) {
+            renderPopover();
+          }
+          return data;
+        }
+        return fetchEntryState(entry, true);
+      })
+      .catch(function () {
+        if (claimingDraftKey === claimKey) claimingDraftKey = '';
+        if (entry.reqSeq === seq) entry.loading = false;
+        return fetchEntryState(entry, true);
       });
   }
 
@@ -562,20 +790,161 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     }
   }
 
-  function activateSoulStudioSurface() {
+  function waitForDomMatch(finderFn, timeoutMs) {
+    return new Promise(function (resolve) {
+      try {
+        var immediate = finderFn();
+        if (immediate) {
+          resolve(immediate);
+          return;
+        }
+      } catch (_) {}
+
+      var settled = false;
+      var observer = null;
+      var pollTimer = null;
+      var timeoutTimer = null;
+
+      function finish(found) {
+        if (settled) return;
+        settled = true;
+        if (observer) {
+          try { observer.disconnect(); } catch (_) {}
+          observer = null;
+        }
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        resolve(found || null);
+      }
+
+      function check() {
+        if (destroyed) {
+          finish(null);
+          return;
+        }
+        try {
+          var hit = finderFn();
+          if (hit) finish(hit);
+        } catch (_) {}
+      }
+
+      if (typeof window.MutationObserver === 'function') {
+        var obsRoot = document.body || document.documentElement;
+        if (obsRoot) {
+          try {
+            observer = new window.MutationObserver(check);
+            observer.observe(obsRoot, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+            });
+          } catch (_) {
+            observer = null;
+          }
+        }
+      }
+
+      pollTimer = setInterval(check, 25);
+      timeoutTimer = setTimeout(function () {
+        check();
+        finish(null);
+      }, timeoutMs || 480);
+    });
+  }
+
+  function dismissMenuWithEscape() {
+    try {
+      var target = document.activeElement || document.body || document;
+      if (target && typeof target.dispatchEvent === 'function') {
+        var ev = null;
+        if (typeof window.KeyboardEvent === 'function') {
+          ev = new window.KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            bubbles: true,
+            cancelable: true,
+          });
+        } else {
+          ev = { type: 'keydown', key: 'Escape', code: 'Escape', keyCode: 27 };
+        }
+        target.dispatchEvent(ev);
+      }
+    } catch (_) {}
+  }
+
+  function triggerElementHoverAndClick(el) {
+    if (!el) return;
+    try {
+      if (typeof el.dispatchEvent === 'function' && typeof window.MouseEvent === 'function') {
+        el.dispatchEvent(new window.MouseEvent('pointerenter', { bubbles: true }));
+        el.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+        el.dispatchEvent(new window.MouseEvent('mouseenter', { bubbles: true }));
+        el.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      }
+    } catch (_) {}
+    try {
+      if (typeof el.click === 'function') el.click();
+    } catch (_) {}
+  }
+
+  function activateSoulStudioSurface(entry) {
+    if (activationInFlight) return activationInFlight;
+
     var soulTitleRe = /soul\\s*studio/i;
     var soulIdRe = /(agy-soul|soul_studio)/i;
     var sidecarUriRe = /^sidecar:\\/\\/agy-soul\\/soul_studio/i;
-    var excludedContainers =
-      '[data-testid="conversation-view"], [data-testid="agent-response"], [data-testid="user-message"], #' +
-      POPOVER_HOST_ID;
+    var pluginsMenuRe = /^\\s*(?:plugins|插件)(?:\\s*[›▸>→]|\\s*\\(\\d+\\)|\\s+\\d+)?\\s*$/i;
 
-    function isExcluded(el) {
-      return Boolean(el && el.closest && el.closest(excludedContainers));
+    var strictAuxExcluded =
+      '[data-testid="conversation-view"], [data-testid="overview-panel"], [data-testid="agent-response"], [data-testid="user-message"], #' +
+      POPOVER_HOST_ID +
+      ', [' +
+      PILL_HOST_ATTR +
+      ']';
+    var messageContentExcluded =
+      '[data-testid="overview-panel"], [data-testid="agent-response"], [data-testid="user-message"], .agy-composer-footer, #' +
+      POPOVER_HOST_ID +
+      ', [' +
+      PILL_HOST_ATTR +
+      ']';
+
+    function isFileLinkElement(el) {
+      if (!el || typeof el.getAttribute !== 'function') return false;
+      var dataUri = String(el.getAttribute('data-uri') || '').trim();
+      if (/^file:\\/\\//i.test(dataUri)) return true;
+      var href = String(el.getAttribute('href') || '').trim();
+      if (/^file:\\/\\//i.test(href)) return true;
+      return false;
     }
 
-    function matchElement(el) {
-      if (!el || isExcluded(el) || !isElementVisible(el)) return false;
+    function isExcludedFromAux(el) {
+      return Boolean(!el || isFileLinkElement(el) || (el.closest && el.closest(strictAuxExcluded)));
+    }
+
+    function isExcludedFromChatContent(el) {
+      return Boolean(!el || isFileLinkElement(el) || (el.closest && el.closest(messageContentExcluded)));
+    }
+
+    function isOutsideMenuPortalInChat(el) {
+      return Boolean(
+        el &&
+          el.closest &&
+          el.closest('[data-testid="conversation-view"]') &&
+          !el.closest('[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]')
+      );
+    }
+
+    function matchSoulStudioElement(el, excludeAllConversationView) {
+      if (!el || !isElementVisible(el)) return false;
+      if (excludeAllConversationView ? isExcludedFromAux(el) : isExcludedFromChatContent(el)) return false;
+
       var sidecarId = String((el.getAttribute && el.getAttribute('data-sidecar-id')) || '').trim();
       if (sidecarId && /^agy-soul\\/soul_studio(?:$|[:/])/i.test(sidecarId)) return true;
 
@@ -589,59 +958,211 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       if (href && /sidecar/i.test(href) && soulIdRe.test(href)) return true;
 
       var text = String(el.textContent || '').trim();
-      var aria = String((el.getAttribute && el.getAttribute('aria-label')) || '');
-      var title = String((el.getAttribute && el.getAttribute('title')) || '');
+      var aria = String((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+      var title = String((el.getAttribute && el.getAttribute('title')) || '').trim();
       return soulTitleRe.test(text) || soulTitleRe.test(aria) || soulTitleRe.test(title);
     }
 
-    // 1. Already-open Soul Studio tab in Aux Pane tab bar
-    var auxTabs = document.querySelectorAll(
-      '[role="tab"], [role="tablist"] button, [data-testid*="tab-bar"] button, [data-testid*="aux"] button'
-    );
-    for (var i = 0; i < auxTabs.length; i += 1) {
-      var tabEl = auxTabs[i];
-      if (matchElement(tabEl)) {
-        try {
-          tabEl.click();
-          closePopover();
-          return 'aux-tab';
-        } catch (_) {}
+    function findMenuSoulStudioItem() {
+      var items = document.querySelectorAll(
+        '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemcheckbox"], [role="menu"] [role="menuitemradio"], [role="menu"] button, [role="menu"] a, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [data-radix-collection-item]'
+      );
+      for (var i = 0; i < items.length; i += 1) {
+        var el = items[i];
+        if (isExcludedFromChatContent(el) || isOutsideMenuPortalInChat(el)) continue;
+        if (matchSoulStudioElement(el, false)) return el;
       }
+      return null;
     }
 
-    // 2a. Exact native Left Sidebar Plugins -> Soul Studio item (Hub 2.36.0 SIDECAR_UI_ENTRYPOINT_SIDEBAR)
-    var exactSidebarItems = document.querySelectorAll(
-      'a[data-testid="plugin-sidebar-item"][data-sidecar-id="agy-soul/soul_studio"], [data-testid="plugin-sidebar-item"][data-sidecar-id="agy-soul/soul_studio"]'
-    );
-    for (var e = 0; e < exactSidebarItems.length; e += 1) {
-      var exactEl = exactSidebarItems[e];
-      if (!isExcluded(exactEl) && isElementVisible(exactEl)) {
-        try {
-          exactEl.click();
-          closePopover();
-          return 'sidebar';
-        } catch (_) {}
+    function findPluginsSubmenuTrigger() {
+      var items = document.querySelectorAll(
+        '[role="menu"] [role="menuitem"], [role="menu"] button, [role="menuitem"], [data-radix-collection-item]'
+      );
+      for (var i = 0; i < items.length; i += 1) {
+        var el = items[i];
+        if (isExcludedFromChatContent(el) || isOutsideMenuPortalInChat(el) || !isElementVisible(el)) continue;
+        var text = String(el.textContent || '').trim();
+        var aria = String((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+        var tid = String((el.getAttribute && el.getAttribute('data-testid')) || '').trim();
+        if (pluginsMenuRe.test(text) || pluginsMenuRe.test(aria) || /plugins/i.test(tid)) {
+          return el;
+        }
       }
+      return null;
     }
 
-    // 2b. Fallback Left Sidebar Plugins -> Soul Studio selector
-    var sidebarItems = document.querySelectorAll(
-      '[data-testid="plugins-section"] a, [data-testid="plugins-section"] button, [role="navigation"] a, [role="navigation"] button, nav a, nav button, aside a, aside button, [data-testid*="sidebar"] a, [data-testid*="sidebar"] button, [data-testid*="sidebar"] [role="button"], [role="treeitem"]'
-    );
-    for (var j = 0; j < sidebarItems.length; j += 1) {
-      var sideEl = sidebarItems[j];
-      if (matchElement(sideEl)) {
-        try {
-          sideEl.click();
-          closePopover();
-          return 'sidebar';
-        } catch (_) {}
+    function findMoreMenuButton237() {
+      var roots = [];
+      if (entry && entry.view && entry.view.closest) {
+        var pane = entry.view.closest('[data-pane-id]');
+        if (pane) roots.push(pane);
+        var split = entry.view.closest('[data-testid="aux-pane-split"]');
+        if (split && split !== pane) roots.push(split);
+        roots.push(entry.view);
       }
+      roots.push(document);
+
+      // Exact verified Antigravity 2.37.0 selector first, then safe fallbacks
+      var exactSelectors =
+        '[data-testid="pane-titlebar-toolbar"] button[data-testid="titlebar-more-actions"], button[data-testid="titlebar-more-actions"], [data-testid="titlebar-more-actions"]';
+      var fallbackSelectors = [
+        '[data-testid="pane-titlebar-toolbar"] button[aria-haspopup="menu"]',
+        '[data-testid="conversation-more-menu-button"]',
+        '[data-testid="pane-more-menu-button"]',
+        '[data-testid="more-options-button"]',
+        'button[aria-label="More actions"]',
+        'button[aria-label="More options"]',
+        'button[aria-label="More"]',
+        'button[aria-label="更多操作"]',
+        'button[aria-label="更多"]',
+        'button[title="More actions"]',
+        'button[title="More options"]',
+      ].join(', ');
+
+      for (var pass = 0; pass < 2; pass += 1) {
+        var sel = pass === 0 ? exactSelectors : fallbackSelectors;
+        for (var r = 0; r < roots.length; r += 1) {
+          var rootNode = roots[r];
+          if (!rootNode || typeof rootNode.querySelectorAll !== 'function') continue;
+          var btns = rootNode.querySelectorAll(sel);
+          for (var i = 0; i < btns.length; i += 1) {
+            var b = btns[i];
+            if (isExcludedFromChatContent(b) || !isElementVisible(b)) continue;
+            return b;
+          }
+        }
+      }
+      return null;
     }
 
-    // 3. Fallback inline status hint inside the popover
-    setPopoverHint('已就绪：点击右侧 + → Soul Studio 或左侧 Plugins → Soul Studio 即可直达', 6000);
-    return 'hint';
+    function findAuxAddButton236() {
+      var addSelectors = [
+        '[data-testid="aux-pane-add-button"]',
+        '[data-testid="add-panel-button"]',
+        '[data-testid*="add-tab"]',
+        'button[aria-label="Add panel"]',
+        'button[aria-label="New tab"]',
+        'button[aria-label="Open panel"]',
+        'button[aria-label="添加面板"]',
+        'button[title="Add panel"]',
+        'button[title="添加面板"]',
+      ].join(', ');
+      var btns = document.querySelectorAll(addSelectors);
+      for (var i = 0; i < btns.length; i += 1) {
+        var b = btns[i];
+        if (isExcludedFromAux(b) || !isElementVisible(b)) continue;
+        return b;
+      }
+      return null;
+    }
+
+    var run = Promise.resolve()
+      .then(function () {
+        // Tier 1: Already-open Soul Studio tab in Aux Pane tab bar
+        var auxTabs = document.querySelectorAll(
+          '[role="tab"], [role="tablist"] button, [data-testid*="tab-bar"] button, [data-testid*="aux"] button'
+        );
+        for (var i = 0; i < auxTabs.length; i += 1) {
+          var tabEl = auxTabs[i];
+          if (matchSoulStudioElement(tabEl, true)) {
+            try {
+              tabEl.click();
+              closePopover();
+              return 'aux-tab';
+            } catch (_) {}
+          }
+        }
+        return null;
+      })
+      .then(function (hit) {
+        if (hit) return hit;
+
+        // Tier 2A (Antigravity 2.37.0): Top-right ··· (More) -> Plugins -> Soul Studio
+        var moreBtn = findMoreMenuButton237();
+        if (!moreBtn) return null;
+
+        var moreAlreadyOpen =
+          moreBtn.getAttribute && String(moreBtn.getAttribute('aria-expanded') || '').toLowerCase() === 'true';
+        if (!moreAlreadyOpen) {
+          try {
+            moreBtn.click();
+          } catch (_) {
+            return null;
+          }
+        }
+
+        return waitForDomMatch(function () {
+          return findMenuSoulStudioItem() || findPluginsSubmenuTrigger();
+        }, 480).then(function (firstMatch) {
+          if (!firstMatch) {
+            dismissMenuWithEscape();
+            return null;
+          }
+          var directSoul = findMenuSoulStudioItem();
+          if (directSoul) {
+            try {
+              directSoul.click();
+              closePopover();
+              return 'menu-237';
+            } catch (_) {
+              dismissMenuWithEscape();
+              return null;
+            }
+          }
+          // Expand Plugins submenu and wait for Soul Studio item
+          triggerElementHoverAndClick(firstMatch);
+          return waitForDomMatch(findMenuSoulStudioItem, 480).then(function (soulItem) {
+            if (soulItem) {
+              try {
+                soulItem.click();
+                closePopover();
+                return 'menu-237';
+              } catch (_) {}
+            }
+            dismissMenuWithEscape();
+            return null;
+          });
+        });
+      })
+      .then(function (hit) {
+        if (hit) return hit;
+
+        // Tier 2B (Antigravity 2.36.0): Aux Pane + (Add panel) -> Soul Studio
+        var addBtn = findAuxAddButton236();
+        if (!addBtn) return null;
+
+        try {
+          addBtn.click();
+        } catch (_) {
+          return null;
+        }
+
+        return waitForDomMatch(findMenuSoulStudioItem, 480).then(function (soulItem) {
+          if (soulItem) {
+            try {
+              soulItem.click();
+              closePopover();
+              return 'menu-236';
+            } catch (_) {}
+          }
+          dismissMenuWithEscape();
+          return null;
+        });
+      })
+      .then(function (hit) {
+        if (hit) return hit;
+        // Tier 3: Fail-Open hint inside popover
+        var activeSnap = (entry && entry.snapshot) || (popoverAnchorPill && popoverAnchorPill.snapshot) || null;
+        setPopoverHint(tr(activeSnap, 'tier3Hint'), 6500);
+        return 'hint';
+      })
+      .finally(function () {
+        activationInFlight = null;
+      });
+
+    activationInFlight = run;
+    return run;
   }
 
   function ensurePopoverHost() {
@@ -736,7 +1257,28 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
           var convId = entry.conversationId || '';
           entry.snapshot = data;
           snapshotCache.set(convId, data);
+          updateDraftTracker(data);
           renderPillEntry(entry);
+          if (typeof data.language === 'string' && data.language) {
+            mountedPills.forEach(function (other) {
+              if (other !== entry && other.snapshot) {
+                other.snapshot.language = data.language;
+                renderPillEntry(other);
+              }
+            });
+          }
+        } else if (data && typeof data.language === 'string' && data.language) {
+          if (entry.snapshot) {
+            entry.snapshot.language = data.language;
+            renderPillEntry(entry);
+          }
+          mountedPills.forEach(function (other) {
+            if (other !== entry && other.snapshot) {
+              other.snapshot.language = data.language;
+              renderPillEntry(other);
+            }
+          });
+          fetchEntryState(entry, true);
         } else {
           fetchEntryState(entry, true);
         }
@@ -748,7 +1290,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       })
       .catch(function (err) {
         popoverBusy = false;
-        setPopoverHint('操作失败：' + ((err && err.message) || '请稍后重试'), 3500);
+        var errSnap = (entry && entry.snapshot) || null;
+        setPopoverHint(tr(errSnap, 'errPrefix') + ((err && err.message) || tr(errSnap, 'errRetry')), 3500);
       });
   }
 
@@ -766,16 +1309,36 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var mem = (snap && snap.memorySummary) || {};
     var convId = entry.conversationId || (snap && snap.conversationId) || '';
     var workspacePath = (snap && snap.workspacePath) || '';
-    var activeScope = convId ? 'conversation' : 'global';
+    var isDraftMode = !convId;
     var convBinding = (convId && bindings.conversations && bindings.conversations[convId]) || null;
+    var activeDraft = isDraftMode ? extractValidPendingDraft(snap) : null;
+    var activeBinding = isDraftMode ? activeDraft : convBinding;
 
-    var hasConvCharOverride = Boolean(convBinding && Object.prototype.hasOwnProperty.call(convBinding, 'characterId'));
-    var hasConvUserOverride = Boolean(convBinding && Object.prototype.hasOwnProperty.call(convBinding, 'userId'));
+    var hasActiveCharOverride = Boolean(
+      activeBinding && Object.prototype.hasOwnProperty.call(activeBinding, 'characterId')
+    );
+    var hasActiveUserOverride = Boolean(
+      activeBinding && Object.prototype.hasOwnProperty.call(activeBinding, 'userId')
+    );
     var currentCharId = resolved ? resolved.characterId : null;
-    var currentUserId = resolved ? resolved.userId : null;
     var isActive = Boolean(resolved && resolved.active);
     var isPaused = Boolean(resolved && resolved.paused);
     var isImmersive = Boolean(resolved && resolved.mode === 'immersive');
+
+    function applyCurrentScopePatch(patch) {
+      if (isDraftMode) {
+        return callRpc('draft.set', {
+          workspacePath: workspacePath,
+          patch: patch,
+        });
+      }
+      return callRpc('binding.set', {
+        scope: 'conversation',
+        conversationId: convId,
+        workspacePath: workspacePath,
+        patch: patch,
+      });
+    }
 
     while (root.firstChild) root.removeChild(root.firstChild);
 
@@ -797,33 +1360,70 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
 
     var titleEl = document.createElement('div');
     titleEl.className = 'pop-title';
-    titleEl.textContent = buildPairTitle(resolved);
+    titleEl.textContent = buildPairTitle(resolved, snap);
     titleCol.appendChild(titleEl);
 
     var subEl = document.createElement('div');
     subEl.className = 'pop-sub';
     var srcPill = document.createElement('span');
     srcPill.className = 'src-pill';
-    srcPill.textContent = sourceLabel(resolved && resolved.source);
+    srcPill.textContent = isDraftMode && activeDraft
+      ? tr(snap, 'srcDraft')
+      : sourceLabel(resolved && resolved.source, snap);
     subEl.appendChild(srcPill);
 
     var stateText = document.createElement('span');
     stateText.textContent = isPaused
-      ? '已暂停 (OOC)'
+      ? tr(snap, 'statusPaused')
       : isActive
-        ? (isImmersive ? '沉浸扮演' : '伴生工作')
-        : '原版助手';
+        ? (isImmersive ? tr(snap, 'statusImmersive') : tr(snap, 'statusCompanion'))
+        : tr(snap, 'vanillaAssistant');
     subEl.appendChild(stateText);
 
     if (mem && mem.pendingReflection) {
       var refTag = document.createElement('span');
       refTag.className = 'reflect-tag';
-      refTag.textContent = '● 待反思';
+      refTag.textContent = tr(snap, 'reflectTag');
       subEl.appendChild(refTag);
     }
 
     titleCol.appendChild(subEl);
     statusRow.appendChild(titleCol);
+
+    var curLang = resolveLang(snap);
+    var langBtn = document.createElement('button');
+    langBtn.type = 'button';
+    langBtn.className = 'lang-toggle-btn';
+    langBtn.setAttribute('data-testid', 'pill-lang-toggle');
+    langBtn.setAttribute('data-lang', curLang);
+    langBtn.disabled = popoverBusy;
+    langBtn.title = tr(snap, 'tipLangToggle');
+    langBtn.setAttribute('aria-label', tr(snap, 'tipLangToggle'));
+    var zhSeg = document.createElement('span');
+    zhSeg.className = 'lang-seg' + (curLang === 'zh-CN' ? ' is-active' : '');
+    zhSeg.textContent = '中';
+    var langSep = document.createElement('span');
+    langSep.className = 'lang-sep';
+    langSep.setAttribute('aria-hidden', 'true');
+    langSep.textContent = '/';
+    var enSeg = document.createElement('span');
+    enSeg.className = 'lang-seg' + (curLang === 'en' ? ' is-active' : '');
+    enSeg.textContent = 'EN';
+    langBtn.appendChild(zhSeg);
+    langBtn.appendChild(langSep);
+    langBtn.appendChild(enSeg);
+    langBtn.addEventListener('click', function () {
+      var nextLang = resolveLang(entry.snapshot) === 'zh-CN' ? 'en' : 'zh-CN';
+      runPopoverMutation(entry, function () {
+        return callRpc('settings.setLanguage', {
+          language: nextLang,
+          conversationId: convId,
+          workspacePath: workspacePath,
+        });
+      });
+    });
+    statusRow.appendChild(langBtn);
+
     header.appendChild(statusRow);
 
     // Quick action buttons
@@ -834,17 +1434,12 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     modeBtn.type = 'button';
     modeBtn.className = 'act-btn' + (isImmersive ? ' is-active' : '');
     modeBtn.disabled = popoverBusy || !currentCharId;
-    modeBtn.textContent = isImmersive ? '🎭 沉浸' : '🤝 伴生';
-    modeBtn.title = isImmersive ? '切换为伴生工作模式' : '切换为沉浸扮演模式';
+    modeBtn.textContent = isImmersive ? tr(snap, 'btnImmersive') : tr(snap, 'btnCompanion');
+    modeBtn.title = isImmersive ? tr(snap, 'tipToCompanion') : tr(snap, 'tipToImmersive');
     modeBtn.addEventListener('click', function () {
       var nextMode = isImmersive ? 'companion' : 'immersive';
       runPopoverMutation(entry, function () {
-        return callRpc('binding.set', {
-          scope: activeScope,
-          conversationId: convId,
-          workspacePath: workspacePath,
-          patch: { mode: nextMode },
-        });
+        return applyCurrentScopePatch({ mode: nextMode });
       });
     });
     actionsRow.appendChild(modeBtn);
@@ -853,8 +1448,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     pauseBtn.type = 'button';
     pauseBtn.className = 'act-btn' + (isPaused ? ' is-active' : '');
     pauseBtn.disabled = popoverBusy || !convId;
-    pauseBtn.textContent = isPaused ? '▶ 恢复' : '⏸ 暂停';
-    pauseBtn.title = convId ? (isPaused ? '恢复当前对话灵魂扮演' : '临时暂停当前对话 (OOC)') : '进入具体对话后可暂停';
+    pauseBtn.textContent = isPaused ? tr(snap, 'btnResume') : tr(snap, 'btnPause');
+    pauseBtn.title = convId ? (isPaused ? tr(snap, 'tipResume') : tr(snap, 'tipPause')) : tr(snap, 'tipPauseDraft');
     pauseBtn.addEventListener('click', function () {
       runPopoverMutation(entry, function () {
         return callRpc('binding.set', {
@@ -871,8 +1466,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     reanchorBtn.type = 'button';
     reanchorBtn.className = 'act-btn';
     reanchorBtn.disabled = popoverBusy || !convId || !isActive;
-    reanchorBtn.textContent = '🔄 巩固';
-    reanchorBtn.title = convId ? '在下一轮重新注入完整灵魂包' : '进入具体对话后可巩固';
+    reanchorBtn.textContent = tr(snap, 'btnReanchor');
+    reanchorBtn.title = convId ? tr(snap, 'tipReanchor') : tr(snap, 'tipReanchorDraft');
     reanchorBtn.addEventListener('click', function () {
       runPopoverMutation(
         entry,
@@ -882,7 +1477,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
             workspacePath: workspacePath,
           });
         },
-        '已安排下一轮重新巩固灵魂'
+        tr(snap, 'hintReanchored')
       );
     });
     actionsRow.appendChild(reanchorBtn);
@@ -899,7 +1494,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       var favSec = document.createElement('div');
       var favHead = document.createElement('div');
       favHead.className = 'sec-head';
-      favHead.textContent = '⭐ 常用搭配';
+      favHead.textContent = tr(snap, 'secFavorites');
       favSec.appendChild(favHead);
 
       var favGrid = document.createElement('div');
@@ -912,13 +1507,13 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
           chip.disabled = popoverBusy;
           var txt = document.createElement('span');
           txt.className = 'chip-text';
-          txt.textContent = fav.label || '常用搭配';
+          txt.textContent = fav.label || tr(snap, 'favFallback');
           chip.appendChild(txt);
           chip.addEventListener('click', function () {
             runPopoverMutation(entry, function () {
               return callRpc('favorites.apply', {
                 id: fav.id,
-                scope: activeScope,
+                scope: isDraftMode ? 'draft' : 'conversation',
                 conversationId: convId,
                 workspacePath: workspacePath,
               });
@@ -936,9 +1531,9 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var charHead = document.createElement('div');
     charHead.className = 'sec-head';
     var charHeadLeft = document.createElement('span');
-    charHeadLeft.textContent = '角色卡';
+    charHeadLeft.textContent = tr(snap, 'secCharacter');
     var charHeadRight = document.createElement('span');
-    charHeadRight.textContent = activeScope === 'conversation' ? '作用：本对话' : '作用：全局';
+    charHeadRight.textContent = isDraftMode ? tr(snap, 'scopeDraft') : tr(snap, 'scopeConv');
     charHead.appendChild(charHeadLeft);
     charHead.appendChild(charHeadRight);
     charSec.appendChild(charHead);
@@ -946,41 +1541,27 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var charGrid = document.createElement('div');
     charGrid.className = 'chip-grid';
 
-    if (activeScope === 'conversation') {
-      var inhChar = document.createElement('button');
-      inhChar.type = 'button';
-      inhChar.className = 'chip' + (!hasConvCharOverride ? ' is-selected' : '');
-      inhChar.disabled = popoverBusy;
-      inhChar.textContent = '↩ 继承上级';
-      inhChar.addEventListener('click', function () {
-        runPopoverMutation(entry, function () {
-          return callRpc('binding.set', {
-            scope: 'conversation',
-            conversationId: convId,
-            workspacePath: workspacePath,
-            patch: { characterId: INHERIT_SENTINEL },
-          });
-        });
+    var inhChar = document.createElement('button');
+    inhChar.type = 'button';
+    inhChar.className = 'chip' + (!hasActiveCharOverride ? ' is-selected' : '');
+    inhChar.disabled = popoverBusy;
+    inhChar.textContent = tr(snap, 'chipInherit');
+    inhChar.addEventListener('click', function () {
+      runPopoverMutation(entry, function () {
+        return applyCurrentScopePatch({ characterId: INHERIT_SENTINEL });
       });
-      charGrid.appendChild(inhChar);
-    }
+    });
+    charGrid.appendChild(inhChar);
 
     var noneChar = document.createElement('button');
     noneChar.type = 'button';
-    var isExplicitNoneChar = activeScope === 'conversation'
-      ? (hasConvCharOverride && convBinding.characterId === null)
-      : !currentCharId;
+    var isExplicitNoneChar = hasActiveCharOverride && activeBinding.characterId === null;
     noneChar.className = 'chip' + (isExplicitNoneChar ? ' is-selected' : '');
     noneChar.disabled = popoverBusy;
-    noneChar.textContent = '✦ 无卡原版';
+    noneChar.textContent = tr(snap, 'chipVanilla');
     noneChar.addEventListener('click', function () {
       runPopoverMutation(entry, function () {
-        return callRpc('binding.set', {
-          scope: activeScope,
-          conversationId: convId,
-          workspacePath: workspacePath,
-          patch: { characterId: null },
-        });
+        return applyCurrentScopePatch({ characterId: null });
       });
     });
     charGrid.appendChild(noneChar);
@@ -990,9 +1571,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       (function (card) {
         var chip = document.createElement('button');
         chip.type = 'button';
-        var selected = activeScope === 'conversation'
-          ? (hasConvCharOverride && convBinding.characterId === card.id)
-          : currentCharId === card.id;
+        var selected = hasActiveCharOverride && activeBinding.characterId === card.id;
         chip.className = 'chip' + (selected ? ' is-selected' : '');
         chip.disabled = popoverBusy;
         chip.title = card.tagline ? card.name + ' — ' + card.tagline : card.name;
@@ -1003,12 +1582,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
         chip.appendChild(txt);
         chip.addEventListener('click', function () {
           runPopoverMutation(entry, function () {
-            return callRpc('binding.set', {
-              scope: activeScope,
-              conversationId: convId,
-              workspacePath: workspacePath,
-              patch: { characterId: card.id },
-            });
+            return applyCurrentScopePatch({ characterId: card.id });
           });
         });
         charGrid.appendChild(chip);
@@ -1022,47 +1596,33 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var userSec = document.createElement('div');
     var userHead = document.createElement('div');
     userHead.className = 'sec-head';
-    userHead.textContent = '用户卡';
+    userHead.textContent = tr(snap, 'secUser');
     userSec.appendChild(userHead);
 
     var userGrid = document.createElement('div');
     userGrid.className = 'chip-grid';
 
-    if (activeScope === 'conversation') {
-      var inhUser = document.createElement('button');
-      inhUser.type = 'button';
-      inhUser.className = 'chip' + (!hasConvUserOverride ? ' is-selected' : '');
-      inhUser.disabled = popoverBusy;
-      inhUser.textContent = '↩ 继承上级';
-      inhUser.addEventListener('click', function () {
-        runPopoverMutation(entry, function () {
-          return callRpc('binding.set', {
-            scope: 'conversation',
-            conversationId: convId,
-            workspacePath: workspacePath,
-            patch: { userId: INHERIT_SENTINEL },
-          });
-        });
+    var inhUser = document.createElement('button');
+    inhUser.type = 'button';
+    inhUser.className = 'chip' + (!hasActiveUserOverride ? ' is-selected' : '');
+    inhUser.disabled = popoverBusy;
+    inhUser.textContent = tr(snap, 'chipInherit');
+    inhUser.addEventListener('click', function () {
+      runPopoverMutation(entry, function () {
+        return applyCurrentScopePatch({ userId: INHERIT_SENTINEL });
       });
-      userGrid.appendChild(inhUser);
-    }
+    });
+    userGrid.appendChild(inhUser);
 
     var noneUser = document.createElement('button');
     noneUser.type = 'button';
-    var isExplicitNoneUser = activeScope === 'conversation'
-      ? (hasConvUserOverride && convBinding.userId === null)
-      : !currentUserId;
+    var isExplicitNoneUser = hasActiveUserOverride && activeBinding.userId === null;
     noneUser.className = 'chip' + (isExplicitNoneUser ? ' is-selected' : '');
     noneUser.disabled = popoverBusy;
-    noneUser.textContent = '✦ 无卡原版';
+    noneUser.textContent = tr(snap, 'chipVanilla');
     noneUser.addEventListener('click', function () {
       runPopoverMutation(entry, function () {
-        return callRpc('binding.set', {
-          scope: activeScope,
-          conversationId: convId,
-          workspacePath: workspacePath,
-          patch: { userId: null },
-        });
+        return applyCurrentScopePatch({ userId: null });
       });
     });
     userGrid.appendChild(noneUser);
@@ -1072,9 +1632,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       (function (card) {
         var chip = document.createElement('button');
         chip.type = 'button';
-        var selected = activeScope === 'conversation'
-          ? (hasConvUserOverride && convBinding.userId === card.id)
-          : currentUserId === card.id;
+        var selected = hasActiveUserOverride && activeBinding.userId === card.id;
         chip.className = 'chip' + (selected ? ' is-selected' : '');
         chip.disabled = popoverBusy;
         chip.title = card.tagline ? card.name + ' — ' + card.tagline : card.name;
@@ -1085,12 +1643,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
         chip.appendChild(txt);
         chip.addEventListener('click', function () {
           runPopoverMutation(entry, function () {
-            return callRpc('binding.set', {
-              scope: activeScope,
-              conversationId: convId,
-              workspacePath: workspacePath,
-              patch: { userId: card.id },
-            });
+            return applyCurrentScopePatch({ userId: card.id });
           });
         });
         userGrid.appendChild(chip);
@@ -1109,6 +1662,12 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       cardEl.appendChild(hintEl);
     }
 
+    // Subtle scope boundary caption
+    var scopeNoteEl = document.createElement('div');
+    scopeNoteEl.className = 'pop-scope-note';
+    scopeNoteEl.textContent = tr(snap, 'scopeNote');
+    cardEl.appendChild(scopeNoteEl);
+
     // --- Bottom Jump Bar ---
     var footerBar = document.createElement('div');
     footerBar.className = 'pop-footer';
@@ -1119,7 +1678,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       var editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'jump-btn';
-      editBtn.textContent = '✏️ 修改当前卡';
+      editBtn.textContent = tr(snap, 'btnEditCard');
+      editBtn.title = tr(snap, 'tipEditCard');
       editBtn.addEventListener('click', function () {
         callRpc('studio.intent', {
           tab: 'library',
@@ -1130,7 +1690,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
         })
           .catch(function () {})
           .finally(function () {
-            activateSoulStudioSurface();
+            activateSoulStudioSurface(entry);
           });
       });
       footerBar.appendChild(editBtn);
@@ -1139,7 +1699,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var newBtn = document.createElement('button');
     newBtn.type = 'button';
     newBtn.className = 'jump-btn';
-    newBtn.textContent = '＋ 添加新卡';
+    newBtn.textContent = tr(snap, 'btnNewCard');
+    newBtn.title = tr(snap, 'tipNewCard');
     newBtn.addEventListener('click', function () {
       callRpc('studio.intent', {
         tab: 'library',
@@ -1149,7 +1710,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       })
         .catch(function () {})
         .finally(function () {
-          activateSoulStudioSurface();
+          activateSoulStudioSurface(entry);
         });
     });
     footerBar.appendChild(newBtn);
@@ -1157,7 +1718,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     var openBtn = document.createElement('button');
     openBtn.type = 'button';
     openBtn.className = 'jump-btn is-primary';
-    openBtn.textContent = '打开工作台';
+    openBtn.textContent = tr(snap, 'btnSidePanel');
+    openBtn.title = tr(snap, 'tipSidePanel');
     openBtn.addEventListener('click', function () {
       callRpc('studio.intent', {
         tab: 'stage',
@@ -1165,7 +1727,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       })
         .catch(function () {})
         .finally(function () {
-          activateSoulStudioSurface();
+          activateSoulStudioSurface(entry);
         });
     });
     footerBar.appendChild(openBtn);
@@ -1236,7 +1798,17 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     footer.appendChild(host);
     mountedPills.set(footer, entry);
     renderPillEntry(entry);
-    fetchEntryState(entry, false);
+    if (!convId) {
+      hadEmptyConvPane = true;
+      fetchEntryState(entry, false);
+    } else if (hadEmptyConvPane && lastPendingDraft && !knownConvIds.has(convId)) {
+      hadEmptyConvPane = false;
+      knownConvIds.add(convId);
+      claimDraftForEntry(entry, convId, lastPendingDraft.workspacePath || '');
+    } else {
+      knownConvIds.add(convId);
+      fetchEntryState(entry, false);
+    }
     return entry;
   }
 
@@ -1265,10 +1837,26 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
         entry.view = item.view;
         entry.primary = item.primary;
         if (entry.conversationId !== nextConvId) {
+          var prevConvId = entry.conversationId;
+          var prevSnap = entry.snapshot;
           entry.conversationId = nextConvId;
           entry.snapshot = snapshotCache.get(nextConvId) || null;
           renderPillEntry(entry);
-          fetchEntryState(entry, true);
+          if (!nextConvId) {
+            hadEmptyConvPane = true;
+            fetchEntryState(entry, true);
+          } else if (!prevConvId && (lastPendingDraft || extractValidPendingDraft(prevSnap))) {
+            hadEmptyConvPane = false;
+            knownConvIds.add(nextConvId);
+            var wsForClaim =
+              (lastPendingDraft && lastPendingDraft.workspacePath) ||
+              (prevSnap && prevSnap.workspacePath) ||
+              '';
+            claimDraftForEntry(entry, nextConvId, wsForClaim);
+          } else {
+            knownConvIds.add(nextConvId);
+            fetchEntryState(entry, true);
+          }
         }
       }
       if (item.primary) primaryHost = entry.host;
@@ -1389,6 +1977,11 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     });
     mountedPills.clear();
     snapshotCache.clear();
+    lastPendingDraft = null;
+    hadEmptyConvPane = false;
+    knownConvIds.clear();
+    claimingDraftKey = '';
+    activationInFlight = null;
 
     try {
       var leftovers = document.querySelectorAll('[' + PILL_HOST_ATTR + '], #' + PILL_HOST_ID + ', #' + POPOVER_HOST_ID + ', #' + LOADER_SCRIPT_ID);

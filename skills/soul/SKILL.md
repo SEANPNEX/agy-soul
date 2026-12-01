@@ -1,6 +1,6 @@
 ---
 name: soul
-description: "管理 agy-soul 灵魂人格插件：唤起 Soul Studio 侧栏与工作台、切换/暂停/巩固当前对话人格、协助编写纯自由 Markdown 角色卡与用户卡，以及维护角色与用户的关系备注和第一人称灵魂记忆。"
+description: "管理 agy-soul 灵魂人格插件：唤起半屏 Soul Studio 辅助面板、切换/暂停/巩固当前对话人格、协助编写纯自由 Markdown 角色卡与用户卡，以及维护角色与用户的关系备注和第一人称灵魂记忆。"
 ---
 
 # `agy-soul` 灵魂人格助手
@@ -9,15 +9,15 @@ description: "管理 agy-soul 灵魂人格插件：唤起 Soul Studio 侧栏与�
 
 每当用户要求打开、查看、切换、暂停或管理灵魂人格设置时，**始终**在回复中附上以下可点击胶囊（切勿使用 `plugin://`）：
 
-- 打开右侧零 Token 辅助面板：[Soul Studio](sidecar://agy-soul/soul_studio/)
+- 打开右侧零 Token 半屏面板：[Soul Studio](sidecar://agy-soul/soul_studio/)
 - 管理插件启停与详情：[agy-soul](customization://agy-soul)
-- 宽屏全页工作台：也可引导用户从 Antigravity **左侧导航栏 → Plugins → Soul Studio** 直接打开完整工作台视图（`/studio`）。
+- 宿主右上角原生入口：在 Antigravity `2.37.0+` 点击会话右上角 `···`（More actions）→ **Plugins → Soul Studio**（`2.36.x` 点击右侧面板 `+` → **Soul Studio**）。
 
-优先引导用户通过 **Soul Studio**（右侧 Aux Pane、左侧 Plugins 全屏工作台或对话框底部状态栏胶囊）完成切换、收藏搭配、暂停（OOC）、巩固灵魂与实时 Token 预览；若用户明确希望由你直接代写卡片或调整配置，再操作本地文件或调用 `core/store.mjs`。
+优先引导用户通过 **Soul Studio 半屏 Aux Pane**（编辑卡片、管理项目/全局默认、翻阅记忆手账与检查更新）或**对话框底部状态栏胶囊**（当前会话快速切卡/模式/暂停/巩固，以及新对话发送首条消息前预选人格）完成操作；若用户明确希望由你直接代写卡片或调整配置，再操作本地文件或调用 `core/store.mjs`。
 
 ## 2. 作用域与工作模式
 
-- **三级作用域（高 → 低）**：`conversation`（当前对话）>`workspace`（当前项目）>`global`（全局默认）。
+- **三级作用域（高 → 低）**：`conversation`（当前对话）>`workspace`（当前项目）>`global`（全局默认）；新对话空白页尚未分配会话 ID 时，可通过 `pendingDraft` 预选本次新对话的人格与模式，首条消息发送后自动转正为当前对话绑定，绝不污染项目或全局默认。
 - **三态继承**：字段省略/继承上级；显式 `null` 强制恢复无卡原版 AGY；指定 `<id>` 激活对应卡片。
 - **两种模式**：
   - `companion`（伴生工作模式，默认）：自然语言交流保持角色性格与口吻，同时触发**表里分层护盾（Artifact Purity Shield）**——写入代码、注释、技术文档、Git Commit、命令行与工具参数时 100% 专业干净、零角色污染。
@@ -62,7 +62,7 @@ updatedAt: "2026-11-29T00:00:00.000Z"
 - 用户卡（`users/<id>.md`）将 `kind` 设为 `"user"`，无需 `defaultMode` 与 `anchor`。
 - 关系备注（`pairs/<characterId>__<userId>.md`）Frontmatter 仅需 `schemaVersion: 1`、`characterId`、`userId`、`updatedAt`。
 
-保存完成后，附上 [Soul Studio](sidecar://agy-soul/soul_studio/) 提示用户可在侧栏或左侧 Plugins 工作台即时预览体量并一键装配。
+保存完成后，附上 [Soul Studio](sidecar://agy-soul/soul_studio/) 提示用户可在右侧半屏面板即时预览体量并一键装配。
 
 <!-- PHASE2_MEMORY_SECTION_START -->
 ## 4. 灵魂记忆与第一人称角色日记（Phase 2）

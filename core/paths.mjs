@@ -44,6 +44,7 @@ export function getPaths(opts = {}) {
     runtimeDir: path.join(dataDir, 'runtime'),
     bindingsFile: path.join(dataDir, 'bindings.json'),
     settingsFile: path.join(dataDir, 'settings.json'),
+    hostEnvFile: path.join(dataDir, 'host-env.json'),
   };
 }
 
@@ -95,21 +96,149 @@ export function slugifyId(input, fallbackPrefix = 'card') {
   return prefix;
 }
 
+const WINDOWS_DRIVE_PATH_REGEX = /^[a-zA-Z]:(?:[\\/]|$)/;
+const WINDOWS_UNC_PATH_REGEX = /^\\\\[^\\]+\\[^\\]+/;
+
+/**
+ * Return true if the given path string represents a Windows drive-letter or UNC path.
+ *
+ * @param {unknown} p
+ * @returns {boolean}
+ */
+export function isWindowsPath(p) {
+  if (typeof p !== 'string') return false;
+  const trimmed = p.trim();
+  return WINDOWS_DRIVE_PATH_REGEX.test(trimmed) || WINDOWS_UNC_PATH_REGEX.test(trimmed);
+}
+
+/**
+ * Decode a `file://` URI into a local filesystem path when applicable.
+ * Handles encoded Windows drive colons (`file:///c%3A/foo`) and UNC hosts (`file://server/share`).
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function decodeFileUriIfNeeded(raw) {
+  if (!/^file:\/\//i.test(raw)) return raw;
+  try {
+    const parsed = new URL(raw);
+    let pathname = decodeURIComponent(parsed.pathname || '');
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      const uncTail = pathname.replace(/\//g, '\\');
+      return `\\\\${parsed.hostname}${uncTail}`;
+    }
+    if (/^\/[a-zA-Z]:(?:\/|$)/.test(pathname)) {
+      pathname = pathname.slice(1);
+    }
+    return pathname || raw;
+  } catch {
+    return raw;
+  }
+}
+
 /**
  * Normalize a workspace path to a canonical absolute path without trailing slash
  * (except for the filesystem root).
  *
+ * Cross-platform guarantees:
+ * - Decodes `file://` URIs cleanly (including `file:///c%3A/...`).
+ * - Normalizes Windows drive letters to uppercase (`c:\foo` -> `C:\foo`) and uses
+ *   canonical `\` separators even when inspected across `win32` / POSIX tests.
+ *
  * @param {unknown} p
+ * @param {{ platform?: string }} [options]
  * @returns {string}
  */
-export function normalizeWorkspacePath(p) {
+export function normalizeWorkspacePath(p, options = {}) {
   if (typeof p !== 'string') return '';
-  const trimmed = p.trim();
+  let trimmed = p.trim();
   if (!trimmed) return '';
+
+  trimmed = decodeFileUriIfNeeded(trimmed);
+  if (!trimmed) return '';
+
+  const platform = options?.platform || process.platform;
+  const treatAsWindows = platform === 'win32' || isWindowsPath(trimmed);
+
+  if (treatAsWindows) {
+    // Handle bare drive like "c:" -> "C:\\"
+    const input = /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
+    let resolved = path.win32.resolve(input);
+    if (/^[a-z]:/.test(resolved)) {
+      resolved = resolved[0].toUpperCase() + resolved.slice(1);
+    }
+    const root = path.win32.parse(resolved).root;
+    if (resolved === root) return resolved;
+    return resolved.replace(/[/\\]+$/, '');
+  }
+
   const resolved = path.resolve(trimmed);
   const root = path.parse(resolved).root;
   if (resolved === root) return resolved;
   return resolved.replace(/[/\\]+$/, '');
+}
+
+/**
+ * Return a comparison key for workspace path matching.
+ * Case-insensitive on Windows paths (drive letter and NTFS folder casing),
+ * exact on POSIX paths.
+ *
+ * @param {unknown} p
+ * @param {{ platform?: string }} [options]
+ * @returns {string}
+ */
+export function getWorkspaceLookupKey(p, options = {}) {
+  const normalized = normalizeWorkspacePath(p, options);
+  if (!normalized) return '';
+  const platform = options?.platform || process.platform;
+  if (platform === 'win32' || isWindowsPath(normalized)) {
+    return normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+/**
+ * Compare two workspace paths for canonical equality (case-insensitive for Windows paths).
+ *
+ * @param {unknown} a
+ * @param {unknown} b
+ * @param {{ platform?: string }} [options]
+ * @returns {boolean}
+ */
+export function isSameWorkspacePath(a, b, options = {}) {
+  const ka = getWorkspaceLookupKey(a, options);
+  const kb = getWorkspaceLookupKey(b, options);
+  return Boolean(ka && kb && ka === kb);
+}
+
+/**
+ * Look up a workspace binding entry from a workspaces map, trying exact normalized key
+ * first and falling back to case-insensitive Windows path matching for legacy entries.
+ *
+ * @param {Record<string, any> | null | undefined} workspacesMap
+ * @param {unknown} workspacePath
+ * @param {{ platform?: string }} [options]
+ * @returns {{ key: string, entry: any } | null}
+ */
+export function findWorkspaceBindingEntry(workspacesMap, workspacePath, options = {}) {
+  if (!workspacesMap || typeof workspacesMap !== 'object' || Array.isArray(workspacesMap)) {
+    return null;
+  }
+  const normalized = normalizeWorkspacePath(workspacePath, options);
+  if (!normalized) return null;
+
+  if (Object.prototype.hasOwnProperty.call(workspacesMap, normalized) && workspacesMap[normalized]) {
+    return { key: normalized, entry: workspacesMap[normalized] };
+  }
+
+  const targetKey = getWorkspaceLookupKey(normalized, options);
+  for (const [rawKey, entry] of Object.entries(workspacesMap)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (getWorkspaceLookupKey(rawKey, options) === targetKey) {
+      return { key: rawKey, entry };
+    }
+  }
+  return null;
 }
 
 /**

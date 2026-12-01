@@ -721,6 +721,38 @@ export function getMemoryBundle({ characterId = null, userId = null } = {}, opts
   };
 }
 
+function getFileMtimeMs(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return Number.NaN;
+    return stat.mtimeMs;
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function getLatestMemoryMtimeMs({ characterId = null, userId = null } = {}, opts = {}) {
+  const validCharId = isValidId(characterId) ? characterId : null;
+  const validUserId = isValidId(userId) ? userId : null;
+  let latestMs = Number.NaN;
+
+  const consider = (ms) => {
+    if (Number.isFinite(ms) && (!Number.isFinite(latestMs) || ms > latestMs)) {
+      latestMs = ms;
+    }
+  };
+
+  if (validUserId) {
+    consider(getFileMtimeMs(resolveSharedFilePath(validUserId, opts)));
+  }
+  if (validCharId && validUserId) {
+    consider(getFileMtimeMs(resolvePairCoreFilePath(validCharId, validUserId, opts)));
+    consider(getFileMtimeMs(resolvePairJournalFilePath(validCharId, validUserId, opts)));
+  }
+
+  return latestMs;
+}
+
 /**
  * Determine whether a conversation's pending reflection prompt is still active
  * under the Single-Writer boundary:
@@ -729,7 +761,7 @@ export function getMemoryBundle({ characterId = null, userId = null } = {}, opts
  *   and memory writes advance memory files' `latestUpdatedAt`.
  *
  * Returns `true` ONLY when `runtime?.pendingReflection === true` AND neither `reflectionAckAt`
- * nor `latestUpdatedAt` is `>= pendingAt`.
+ * nor any of the up to 3 memory files' `mtimeMs` (`statSync` only, zero file reads) is `>= pendingAt`.
  *
  * @param {{ runtime?: object | null, bindings?: object | null, characterId?: string | null, userId?: string | null, opts?: object }} [params={}]
  * @returns {boolean}
@@ -765,14 +797,12 @@ export function isPendingReflectionEffective({
 
   const effectiveCharId = characterId ?? runtime.characterId ?? null;
   const effectiveUserId = userId ?? runtime.userId ?? null;
-  if (effectiveCharId || effectiveUserId) {
-    const bundle = getMemoryBundle(
+  if ((effectiveCharId || effectiveUserId) && Number.isFinite(pendingAtMs)) {
+    const latestMs = getLatestMemoryMtimeMs(
       { characterId: effectiveCharId, userId: effectiveUserId },
       opts,
     );
-    const latestIso = bundle.stats.latestUpdatedAt;
-    const latestMs = latestIso ? Date.parse(latestIso) : Number.NaN;
-    if (Number.isFinite(latestMs) && Number.isFinite(pendingAtMs) && latestMs >= pendingAtMs) {
+    if (Number.isFinite(latestMs) && latestMs >= pendingAtMs) {
       return false;
     }
   }

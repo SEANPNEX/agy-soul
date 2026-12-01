@@ -10,14 +10,17 @@ import {
   compileFullPrompt,
   compileReunionPrompt,
 } from '../core/compiler.mjs';
+import { resolveHostCompat } from '../core/host-compat.mjs';
+import { normalizeLanguage } from '../core/i18n.mjs';
 import {
   buildMemorySnapshot,
   findMemoryFlashback,
   isPendingReflectionEffective,
 } from '../core/memory.mjs';
-import { normalizeWorkspacePath, resolveConversationDbPath } from '../core/paths.mjs';
+import { normalizeWorkspacePath, resolveAppDataDir, resolveConversationDbPath } from '../core/paths.mjs';
 import { computeConfigHash, resolveEffectiveConfig } from '../core/resolver.mjs';
 import {
+  isPendingDraftValid,
   pruneRuntimeFiles,
   readBindings,
   readRuntime,
@@ -171,6 +174,7 @@ function readConversationDbSignals(dbPath, { readSubagent = true, readCompact = 
   const signals = {
     isSubagent: false,
     compactMarker: '',
+    sqliteCompactChecked: false,
   };
   if (!dbPath || typeof dbPath !== 'string') return signals;
   if (!fs.existsSync(dbPath)) return signals;
@@ -211,6 +215,7 @@ function readConversationDbSignals(dbPath, { readSubagent = true, readCompact = 
           const row = db
             .prepare('SELECT idx FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT 1')
             .get(CHECKPOINT_STEP_TYPE);
+          signals.sqliteCompactChecked = true;
           if (row && row.idx !== null && row.idx !== undefined) {
             const idx = Number(row.idx);
             if (Number.isFinite(idx)) {
@@ -353,25 +358,30 @@ export function detectCompactMarker(payload, options = {}) {
   const env = options?.env ?? process.env;
   const convId = resolveConvId(payload, env);
   const dbPath = convId ? resolveDbPath(convId, payload, options, env) : '';
-  const sqliteMarker = dbPath
-    ? readConversationDbSignals(dbPath, { readSubagent: false, readCompact: true }).compactMarker
-    : '';
-  if (sqliteMarker) return sqliteMarker;
+  if (dbPath) {
+    const dbSignals = readConversationDbSignals(dbPath, { readSubagent: false, readCompact: true });
+    if (dbSignals.sqliteCompactChecked) {
+      return dbSignals.compactMarker;
+    }
+    if (dbSignals.compactMarker) return dbSignals.compactMarker;
+  }
   return scanTranscriptForCheckpoint(payload?.transcriptPath);
 }
 
 /**
  * SPIKE Contract Lock L4:
  * Build the `PreInvocation` stdout response object.
- * Includes `metadata.user_markdown` ONLY when `chatBadgeStyle === 'inline_badge'`.
+ * Includes `metadata.user_markdown` ONLY when `chatBadgeStyle === 'inline_badge' && allowMetadata === true`
+ * and `badgeMarkdown` is non-empty; otherwise strictly omits the `metadata` key.
  *
- * @param {{ systemMessage?: string, badgeMarkdown?: string, chatBadgeStyle?: string }} [params]
+ * @param {{ systemMessage?: string, badgeMarkdown?: string, chatBadgeStyle?: string, allowMetadata?: boolean }} [params]
  * @returns {object}
  */
 export function buildHookOutput({
   systemMessage = '',
   badgeMarkdown = '',
-  chatBadgeStyle = 'inline_badge',
+  chatBadgeStyle = 'native_collapsible',
+  allowMetadata = true,
 } = {}) {
   if (typeof systemMessage !== 'string' || !systemMessage.trim()) {
     return {};
@@ -379,7 +389,12 @@ export function buildHookOutput({
   const msgObj = {
     systemMessage,
   };
-  if (chatBadgeStyle === 'inline_badge' && typeof badgeMarkdown === 'string' && badgeMarkdown.trim()) {
+  if (
+    chatBadgeStyle === 'inline_badge' &&
+    allowMetadata === true &&
+    typeof badgeMarkdown === 'string' &&
+    badgeMarkdown.trim()
+  ) {
     msgObj.metadata = {
       user_markdown: badgeMarkdown,
     };
@@ -468,13 +483,14 @@ export function runPreInvocation(payload, options = {}) {
     // Strictly read-only on settings.json & bindings.json (Single-Writer invariant).
     const settings = readSettings(storeOpts);
     const bindings = readBindings(storeOpts);
-    const lang = settings.language || 'zh-CN';
+    const lang = normalizeLanguage(settings.language);
 
     const dbPath = resolveDbPath(convId, payload, options, env);
 
     // Subagent Guard (Lock L6) — single read-only SQLite open fetches both subagent & compact signals.
     let isSubagent = false;
     let sqliteCompactMarker = '';
+    let sqliteCompactChecked = false;
     let dbInspectedForCompact = false;
 
     if (typeof payload.isSubagent === 'boolean') {
@@ -483,6 +499,7 @@ export function runPreInvocation(payload, options = {}) {
       const dbSignals = readConversationDbSignals(dbPath, { readSubagent: true, readCompact: true });
       isSubagent = dbSignals.isSubagent;
       sqliteCompactMarker = dbSignals.compactMarker;
+      sqliteCompactChecked = dbSignals.sqliteCompactChecked;
       dbInspectedForCompact = true;
     }
 
@@ -503,13 +520,57 @@ export function runPreInvocation(payload, options = {}) {
       payload.cwd || firstWorkspacePath || runtime.workspacePath || '',
     );
 
+    // Host version compatibility shield (Antigravity 2.37.0 ScrubInternalFields panic protection)
+    const appDataDir =
+      typeof options?.appDataDir === 'string' && options.appDataDir.trim()
+        ? options.appDataDir.trim()
+        : resolveAppDataDir(payload, env);
+    const hostCompat = resolveHostCompat({
+      env,
+      appDataDir,
+      opts: storeOpts,
+      hostVersion: options?.hostVersion,
+      allowMetadata: options?.allowMetadata,
+    });
+    const effectiveAllowMetadata = hostCompat.allowMetadata !== false;
+
+    // Race-safe new-chat pendingDraft fallback (strictly read-only on bindings.json)
+    const pendingDraft = bindings.pendingDraft;
+    let draftOverride = null;
+    if (
+      !hasExplicitConvBinding &&
+      pendingDraft &&
+      typeof pendingDraft === 'object' &&
+      typeof pendingDraft.token === 'string' &&
+      pendingDraft.token
+    ) {
+      const alreadyClaimedInBindings = Object.values(bindings.conversations || {}).some(
+        (entry) => entry && typeof entry === 'object' && entry.claimedDraftToken === pendingDraft.token,
+      );
+      if (!alreadyClaimedInBindings) {
+        if (runtime.claimedDraftToken && runtime.claimedDraftToken === pendingDraft.token) {
+          draftOverride = pendingDraft;
+        } else if (
+          runtime.hash === '' &&
+          !runtime.claimedDraftToken &&
+          isPendingDraftValid(pendingDraft, { workspacePath, now: nowDate })
+        ) {
+          draftOverride = pendingDraft;
+        }
+      }
+    }
+
     let resolved = resolveEffectiveConfig({
       conversationId: convId,
       workspacePath,
       bindings,
       settings,
+      draftOverride,
       opts: storeOpts,
     });
+    const nextClaimedDraftToken = resolved.isDraft
+      ? resolved.draftToken
+      : runtime.claimedDraftToken || '';
 
     // Phase 2 memory snapshot + hash binding
     const memoryHook = options?.memoryHook !== undefined ? options.memoryHook : defaultMemoryHook;
@@ -558,13 +619,18 @@ export function runPreInvocation(payload, options = {}) {
     }
 
     // Dual /compact detection (Lock L2)
+    // Only fall back to scanning transcript.jsonl (up to 1MB) when SQLite `steps` could not be checked.
     if (!dbInspectedForCompact) {
-      sqliteCompactMarker = readConversationDbSignals(dbPath, {
+      const compactSignals = readConversationDbSignals(dbPath, {
         readSubagent: false,
         readCompact: true,
-      }).compactMarker;
+      });
+      sqliteCompactMarker = compactSignals.compactMarker;
+      sqliteCompactChecked = compactSignals.sqliteCompactChecked;
     }
-    const compactMarker = sqliteCompactMarker || scanTranscriptForCheckpoint(payload.transcriptPath);
+    const compactMarker = sqliteCompactChecked
+      ? sqliteCompactMarker
+      : sqliteCompactMarker || scanTranscriptForCheckpoint(payload.transcriptPath);
     const effectiveCompactMarker = compactMarker || runtime.lastCompactMarker || '';
     const compacted =
       Boolean(compactMarker && runtime.lastCompactMarker !== compactMarker && runtime.hash !== '') ||
@@ -605,6 +671,14 @@ export function runPreInvocation(payload, options = {}) {
       pruneRuntimeFiles(storeOpts, maxRuntimeFiles);
     };
 
+    const willUseMetadata = (badge) =>
+      Boolean(
+        settings.chatBadgeStyle === 'inline_badge' &&
+          effectiveAllowMetadata &&
+          typeof badge === 'string' &&
+          badge.trim(),
+      );
+
     const emitFull = (reason, resetFlashed) => {
       const prompt = compileFullPrompt(resolved, {
         now: nowDate,
@@ -620,6 +694,7 @@ export function runPreInvocation(payload, options = {}) {
         extra: { memoryIncluded },
         lang,
       });
+      const usedMetadata = willUseMetadata(badge);
       writeAndPrune({
         ...runtime,
         ...reflectionFields,
@@ -638,6 +713,8 @@ export function runPreInvocation(payload, options = {}) {
         lastInteractionAt: nowIso,
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
+        lastDeliveryMode: usedMetadata ? 'metadata' : 'plain',
+        claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: resetFlashed ? [] : runtime.flashedMemoryIds,
         updatedAt: nowIso,
       });
@@ -645,6 +722,7 @@ export function runPreInvocation(payload, options = {}) {
         systemMessage: prompt,
         badgeMarkdown: badge,
         chatBadgeStyle: settings.chatBadgeStyle,
+        allowMetadata: effectiveAllowMetadata,
       });
     };
 
@@ -656,6 +734,7 @@ export function runPreInvocation(payload, options = {}) {
         reason: resolved.paused ? 'paused' : 'default',
         lang,
       });
+      const usedMetadata = willUseMetadata(badge);
       writeAndPrune({
         ...runtime,
         ...reflectionFields,
@@ -674,6 +753,8 @@ export function runPreInvocation(payload, options = {}) {
         lastInteractionAt: nowIso,
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
+        lastDeliveryMode: usedMetadata ? 'metadata' : 'plain',
+        claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: [],
         updatedAt: nowIso,
       });
@@ -681,16 +762,23 @@ export function runPreInvocation(payload, options = {}) {
         systemMessage: prompt,
         badgeMarkdown: badge,
         chatBadgeStyle: settings.chatBadgeStyle,
+        allowMetadata: effectiveAllowMetadata,
       });
     };
 
-    // P1: Force Reanchor / Compaction Recovery
+    // P1: Force Reanchor / Compaction Recovery / Host-Compat Self-Healing
     const forceReanchor = resolved.reanchorToken > runtime.lastReanchorToken;
     const compactRecover = compacted && settings.reinjectOnCompact;
-    if (forceReanchor || compactRecover) {
+    const hostCompatRecover = Boolean(
+      resolved.active &&
+        runtime.active &&
+        !effectiveAllowMetadata &&
+        runtime.lastDeliveryMode !== 'plain',
+    );
+    if (forceReanchor || compactRecover || hostCompatRecover) {
       if (resolved.active) {
-        const reason = forceReanchor ? 'reanchor' : 'compact';
-        return emitFull(reason, compactRecover || pairChanged);
+        const reason = forceReanchor ? 'reanchor' : compactRecover ? 'compact' : 'recover';
+        return emitFull(reason, compactRecover || hostCompatRecover || pairChanged);
       }
       if (runtime.active) {
         return emitClear();
@@ -708,6 +796,7 @@ export function runPreInvocation(payload, options = {}) {
           lastInvocationNum: invocationNum,
           lastReanchorToken: resolved.reanchorToken,
           lastCompactMarker: effectiveCompactMarker,
+          claimedDraftToken: nextClaimedDraftToken,
           updatedAt: nowIso,
         });
       }
@@ -732,8 +821,32 @@ export function runPreInvocation(payload, options = {}) {
       return {};
     }
 
-    // Inactive steady-state conversation (brand-new vanilla or already cleared): avoid polluting runtime/.
+    // Inactive steady-state conversation: record claimedDraftToken if an explicit vanilla draft was applied,
+    // otherwise avoid polluting runtime/.
     if (!resolved.active) {
+      if (resolved.isDraft && nextClaimedDraftToken && runtime.claimedDraftToken !== nextClaimedDraftToken) {
+        writeAndPrune({
+          ...runtime,
+          ...reflectionFields,
+          conversationId: convId,
+          workspacePath,
+          hash: '',
+          active: false,
+          characterId: null,
+          userId: null,
+          mode: 'companion',
+          lastStepCount: nextStepCount,
+          lastInvocationNum: invocationNum,
+          userTurnCount: nextUserTurnCount,
+          turnsSinceAnchor: 0,
+          lastReanchorToken: resolved.reanchorToken,
+          lastInteractionAt: nowIso,
+          lastCompactMarker: effectiveCompactMarker,
+          lastUserInput: nextLastUserInput,
+          claimedDraftToken: nextClaimedDraftToken,
+          updatedAt: nowIso,
+        });
+      }
       return {};
     }
 
@@ -828,6 +941,9 @@ export function runPreInvocation(payload, options = {}) {
         ? dedupeIds(runtime.flashedMemoryIds, flashbackIds)
         : runtime.flashedMemoryIds;
 
+    const usedMetadata = prompt ? willUseMetadata(badge) : false;
+    const nextDeliveryMode = prompt ? (usedMetadata ? 'metadata' : 'plain') : runtime.lastDeliveryMode;
+
     writeRuntime(
       convId,
       {
@@ -848,6 +964,8 @@ export function runPreInvocation(payload, options = {}) {
         lastInteractionAt: nowIso,
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
+        lastDeliveryMode: nextDeliveryMode,
+        claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: nextFlashedMemoryIds,
         updatedAt: nowIso,
       },
@@ -862,6 +980,7 @@ export function runPreInvocation(payload, options = {}) {
       systemMessage: prompt,
       badgeMarkdown: badge,
       chatBadgeStyle: settings.chatBadgeStyle,
+      allowMetadata: effectiveAllowMetadata,
     });
   } catch {
     // Fail-Open invariant

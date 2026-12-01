@@ -9,10 +9,14 @@ import {
   safeReadJsonSync,
   safeReadTextSync,
 } from './atomic-fs.mjs';
+import { DEFAULT_LANGUAGE, normalizeLanguage } from './i18n.mjs';
 import {
+  findWorkspaceBindingEntry,
   getPairFilename,
   getPaths,
+  getWorkspaceLookupKey,
   isSafeAvatarFilename,
+  isSameWorkspacePath,
   isValidId,
   normalizeWorkspacePath,
   safeConversationFilename,
@@ -25,6 +29,7 @@ export const VALID_MODES = Object.freeze(['companion', 'immersive']);
 export const MAX_FAVORITES = 12;
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 export const INHERIT_SENTINEL = '__inherit__';
+export const DEFAULT_PENDING_DRAFT_TTL_MS = 30 * 60 * 1000;
 
 export const CHARACTER_FIELD_ORDER = Object.freeze([
   'schemaVersion',
@@ -61,8 +66,8 @@ export const PAIR_FIELD_ORDER = Object.freeze([
 
 export const DEFAULT_SETTINGS = Object.freeze({
   version: 1,
-  language: 'zh-CN',
-  chatBadgeStyle: 'inline_badge',
+  language: DEFAULT_LANGUAGE,
+  chatBadgeStyle: 'native_collapsible',
   reinjectOnCompact: true,
   periodicAnchorTurns: 0,
   temporalAwareness: true,
@@ -89,6 +94,7 @@ export const DEFAULT_BINDINGS = Object.freeze({
   workspaces: Object.freeze({}),
   conversations: Object.freeze({}),
   favorites: Object.freeze([]),
+  pendingDraft: null,
 });
 
 /**
@@ -105,6 +111,7 @@ export function createDefaultBindings() {
     workspaces: {},
     conversations: {},
     favorites: [],
+    pendingDraft: null,
   };
 }
 
@@ -132,6 +139,8 @@ export function createDefaultRuntime(conversationId = '', workspacePath = '') {
     lastInteractionAt: null,
     lastCompactMarker: '',
     lastUserInput: '',
+    lastDeliveryMode: '',
+    claimedDraftToken: '',
     // Phase 2 fields
     flashedMemoryIds: [],
     turnsSinceReflection: 0,
@@ -449,6 +458,28 @@ export function saveCard(kind, input, opts = {}) {
     throw new Error(`Invalid avatar filename: ${String(incomingMeta.avatar)}`);
   }
 
+  // If cloning / creating a new card with an existing avatar filename belonging to another card,
+  // duplicate the avatar bytes into this new card's own `<kind>-<id>.<ext>` file so future uploads
+  // or deletions on either card never alias or clobber each other.
+  if (input.createNew && avatar && isSafeAvatarFilename(avatar)) {
+    const ext = path.extname(avatar).toLowerCase();
+    const ownedName = `${kind}-${id}${ext}`;
+    if (avatar !== ownedName) {
+      const srcAvatarPath = resolveAvatarPath(avatar, opts);
+      if (srcAvatarPath && fs.existsSync(srcAvatarPath)) {
+        try {
+          ensureDirSync(paths.avatarsDir);
+          const dstAvatarPath = assertPathInside(paths.avatarsDir, path.join(paths.avatarsDir, ownedName));
+          const bytes = fs.readFileSync(srcAvatarPath);
+          atomicWriteFileSync(dstAvatarPath, bytes);
+          avatar = ownedName;
+        } catch {
+          // Best-effort: keep referencing existing avatar filename if copy fails
+        }
+      }
+    }
+  }
+
   const nameRaw =
     typeof incomingMeta.name === 'string' && incomingMeta.name.trim()
       ? incomingMeta.name.trim()
@@ -497,6 +528,11 @@ export function saveCard(kind, input, opts = {}) {
   const filePath = assertPathInside(dir, path.join(dir, `${id}.md`));
   atomicWriteFileSync(filePath, serialized);
 
+  // Clean up orphaned previous avatar file when avatar is cleared or replaced
+  if (existing?.avatar && existing.avatar !== cleanMeta.avatar) {
+    cleanupOrphanAvatar(existing.avatar, opts);
+  }
+
   return normalizeCard(kind, id, { meta: cleanMeta, body, hasFrontmatter: true }, filePath, serialized);
 }
 
@@ -509,6 +545,26 @@ function isAvatarReferencedByAnyCard(avatarFileName, opts) {
     }
   }
   return false;
+}
+
+function cleanupOrphanAvatar(avatarFileName, opts) {
+  if (!avatarFileName || !isSafeAvatarFilename(avatarFileName)) {
+    return null;
+  }
+  if (isAvatarReferencedByAnyCard(avatarFileName, opts)) {
+    return null;
+  }
+  const avatarPath = resolveAvatarPath(avatarFileName, opts);
+  if (!avatarPath || !fs.existsSync(avatarPath)) {
+    return null;
+  }
+  try {
+    fs.unlinkSync(avatarPath);
+    return avatarFileName;
+  } catch {
+    // Best-effort cleanup
+    return null;
+  }
 }
 
 /**
@@ -536,20 +592,7 @@ export function deleteCard(kind, id, opts = {}) {
   }
 
   // Remove owned avatar if no remaining card references it
-  let removedAvatar = null;
-  if (existing?.avatar && isSafeAvatarFilename(existing.avatar)) {
-    if (!isAvatarReferencedByAnyCard(existing.avatar, opts)) {
-      const avatarPath = resolveAvatarPath(existing.avatar, opts);
-      if (avatarPath && fs.existsSync(avatarPath)) {
-        try {
-          fs.unlinkSync(avatarPath);
-          removedAvatar = existing.avatar;
-        } catch {
-          // Best-effort cleanup
-        }
-      }
-    }
-  }
+  const removedAvatar = existing?.avatar ? cleanupOrphanAvatar(existing.avatar, opts) : null;
 
   // Prune dangling references from bindings.json
   const field = kind === 'character' ? 'characterId' : 'userId';
@@ -575,6 +618,11 @@ export function deleteCard(kind, id, opts = {}) {
         bindings.conversations[cid] = entry;
         prunedBindings = true;
       }
+    }
+    if (bindings.pendingDraft && bindings.pendingDraft[field] === id) {
+      delete bindings.pendingDraft[field];
+      bindings.pendingDraft.updatedAt = new Date().toISOString();
+      prunedBindings = true;
     }
     const nextFavorites = [];
     for (const fav of bindings.favorites) {
@@ -839,6 +887,33 @@ export function resolveAvatarPath(fileName, opts = {}) {
   }
 }
 
+function normalizeWorkspaceScopeMap(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const byLookupKey = new Map();
+  for (const [rawKey, v] of Object.entries(rawMap)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const canonicalKey = normalizeWorkspacePath(rawKey) || rawKey;
+    const lookupKey = getWorkspaceLookupKey(canonicalKey) || canonicalKey;
+    const existing = byLookupKey.get(lookupKey);
+    if (!existing) {
+      byLookupKey.set(lookupKey, { key: canonicalKey, entry: { ...v } });
+      continue;
+    }
+    const existingMs = Date.parse(existing.entry?.updatedAt || '') || 0;
+    const nextMs = Date.parse(v?.updatedAt || '') || 0;
+    if (nextMs >= existingMs) {
+      byLookupKey.set(lookupKey, { key: canonicalKey, entry: { ...existing.entry, ...v } });
+    } else {
+      byLookupKey.set(lookupKey, { key: existing.key, entry: { ...v, ...existing.entry } });
+    }
+  }
+  const out = {};
+  for (const { key, entry } of byLookupKey.values()) {
+    out[key] = entry;
+  }
+  return out;
+}
+
 function normalizeScopeMap(rawMap) {
   if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
   const out = {};
@@ -848,6 +923,56 @@ function normalizeScopeMap(rawMap) {
     }
   }
   return out;
+}
+
+function hasDraftOverrideFields(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return (
+    (Object.prototype.hasOwnProperty.call(obj, 'characterId') && obj.characterId !== undefined) ||
+    (Object.prototype.hasOwnProperty.call(obj, 'userId') && obj.userId !== undefined) ||
+    (Object.prototype.hasOwnProperty.call(obj, 'mode') && obj.mode !== undefined)
+  );
+}
+
+function normalizePendingDraft(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const token = typeof raw.token === 'string' && raw.token.trim() ? raw.token.trim() : '';
+  if (!token) {
+    return null;
+  }
+  const draft = {
+    token,
+    workspacePath: raw.workspacePath ? normalizeWorkspacePath(raw.workspacePath) : '',
+  };
+  if (Object.prototype.hasOwnProperty.call(raw, 'characterId') && raw.characterId !== undefined) {
+    if (raw.characterId === null) {
+      draft.characterId = null;
+    } else if (typeof raw.characterId === 'string' && isValidId(raw.characterId)) {
+      draft.characterId = raw.characterId;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'userId') && raw.userId !== undefined) {
+    if (raw.userId === null) {
+      draft.userId = null;
+    } else if (typeof raw.userId === 'string' && isValidId(raw.userId)) {
+      draft.userId = raw.userId;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'mode') && raw.mode !== undefined) {
+    if (raw.mode === null) {
+      draft.mode = null;
+    } else if (raw.mode === 'companion' || raw.mode === 'immersive') {
+      draft.mode = raw.mode;
+    }
+  }
+  if (!hasDraftOverrideFields(draft)) {
+    return null;
+  }
+  draft.updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null;
+  draft.expiresAt = typeof raw.expiresAt === 'string' && raw.expiresAt ? raw.expiresAt : null;
+  return draft;
 }
 
 function normalizeBindings(raw) {
@@ -861,7 +986,7 @@ function normalizeBindings(raw) {
     userId: typeof g.userId === 'string' && isValidId(g.userId) ? g.userId : null,
     mode: g.mode === 'companion' || g.mode === 'immersive' ? g.mode : null,
   };
-  base.workspaces = normalizeScopeMap(raw.workspaces);
+  base.workspaces = normalizeWorkspaceScopeMap(raw.workspaces);
   base.conversations = normalizeScopeMap(raw.conversations);
   base.favorites = Array.isArray(raw.favorites)
     ? raw.favorites
@@ -875,6 +1000,7 @@ function normalizeBindings(raw) {
           mode: f.mode === 'companion' || f.mode === 'immersive' ? f.mode : null,
         }))
     : [];
+  base.pendingDraft = normalizePendingDraft(raw.pendingDraft);
   return base;
 }
 
@@ -965,7 +1091,11 @@ export function setBindingScope({ scope, conversationId, workspacePath, patch = 
     if (!normalizedWs) {
       throw new Error('workspacePath is required for workspace scope');
     }
-    const entry = bindings.workspaces[normalizedWs] ? { ...bindings.workspaces[normalizedWs] } : {};
+    const matched = findWorkspaceBindingEntry(bindings.workspaces, normalizedWs);
+    const entry = matched?.entry ? { ...matched.entry } : {};
+    if (matched && matched.key !== normalizedWs) {
+      delete bindings.workspaces[matched.key];
+    }
     for (const key of ['characterId', 'userId', 'mode']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
         applyTriStateField(entry, key, patch[key], false);
@@ -1042,6 +1172,215 @@ export function bumpReanchorToken(conversationId, opts = {}) {
   return {
     conversationId: convId,
     reanchorToken: nextToken,
+    bindings: saved,
+  };
+}
+
+function coerceTimestampMs(now) {
+  if (now instanceof Date) {
+    const ms = now.getTime();
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  if (typeof now === 'number' && Number.isFinite(now)) {
+    return now;
+  }
+  if (typeof now === 'string' && now.trim()) {
+    const parsed = Date.parse(now);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+  return Date.now();
+}
+
+function findConversationClaimingDraft(conversations, token) {
+  if (!token || !conversations || typeof conversations !== 'object') return '';
+  for (const [cid, entry] of Object.entries(conversations)) {
+    if (entry && typeof entry === 'object' && entry.claimedDraftToken === token) {
+      return cid;
+    }
+  }
+  return '';
+}
+
+/**
+ * Check whether a pendingDraft object is non-null, structurally valid, unexpired,
+ * and matches the requested workspacePath (empty or equal).
+ *
+ * @param {object | null | undefined} draft
+ * @param {{ workspacePath?: string, now?: Date | string | number }} [params]
+ * @returns {boolean}
+ */
+export function isPendingDraftValid(draft, { workspacePath = '', now } = {}) {
+  const normalized = normalizePendingDraft(draft);
+  if (!normalized) return false;
+  if (!normalized.expiresAt) return false;
+
+  const expiresMs = Date.parse(normalized.expiresAt);
+  if (!Number.isFinite(expiresMs)) return false;
+
+  const nowMs = coerceTimestampMs(now);
+  if (nowMs >= expiresMs) return false;
+
+  const draftWs = normalized.workspacePath;
+  const targetWs = normalizeWorkspacePath(workspacePath || '');
+  if (draftWs && targetWs && !isSameWorkspacePath(draftWs, targetWs)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Set or update the pre-selection draft for an upcoming new conversation (`bindings.pendingDraft`).
+ * Uses tri-state semantics (`'__inherit__'` / `undefined` removes field, `null` forces vanilla/default,
+ * string sets card ID or mode). When all override fields revert to inherit, clears `pendingDraft` to `null`.
+ *
+ * @param {{ patch?: Record<string, unknown>, workspacePath?: string, ttlMs?: number, now?: Date | string | number }} [params]
+ * @param {object} [opts]
+ * @returns {{ draft: object | null, bindings: object }}
+ */
+export function setPendingDraft(
+  { patch = {}, workspacePath = '', ttlMs = DEFAULT_PENDING_DRAFT_TTL_MS, now } = {},
+  opts = {},
+) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('patch must be an object');
+  }
+
+  const bindings = readBindings(opts);
+  const nowMs = coerceTimestampMs(now);
+  const nowIso = new Date(nowMs).toISOString();
+  const normalizedWs = normalizeWorkspacePath(workspacePath || '');
+
+  const prev = bindings.pendingDraft;
+  const canMergePrev =
+    prev &&
+    isPendingDraftValid(prev, { workspacePath: normalizedWs, now: nowMs }) &&
+    !findConversationClaimingDraft(bindings.conversations, prev.token);
+
+  const draft = canMergePrev
+    ? { ...prev }
+    : {
+        token: `draft_${crypto.randomBytes(6).toString('hex')}`,
+        workspacePath: normalizedWs,
+      };
+
+  if (normalizedWs) {
+    draft.workspacePath = normalizedWs;
+  }
+
+  for (const key of ['characterId', 'userId', 'mode']) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) {
+      applyTriStateField(draft, key, patch[key], false);
+    }
+  }
+
+  if (!hasDraftOverrideFields(draft)) {
+    bindings.pendingDraft = null;
+  } else {
+    const parsedTtl = Number(ttlMs);
+    const effectiveTtl =
+      Number.isFinite(parsedTtl) && parsedTtl >= 0 ? parsedTtl : DEFAULT_PENDING_DRAFT_TTL_MS;
+    draft.updatedAt = nowIso;
+    draft.expiresAt = new Date(nowMs + effectiveTtl).toISOString();
+    bindings.pendingDraft = draft;
+  }
+
+  const saved = writeBindings(bindings, opts);
+  return {
+    draft: saved.pendingDraft,
+    bindings: saved,
+  };
+}
+
+/**
+ * Clear `bindings.pendingDraft` back to `null`.
+ *
+ * @param {object} [opts]
+ * @returns {{ cleared: boolean, bindings: object }}
+ */
+export function clearPendingDraft(opts = {}) {
+  const bindings = readBindings(opts);
+  const hadDraft = bindings.pendingDraft !== null;
+  bindings.pendingDraft = null;
+  const saved = hadDraft ? writeBindings(bindings, opts) : bindings;
+  return {
+    cleared: hadDraft,
+    bindings: saved,
+  };
+}
+
+/**
+ * Atomically promote a matching valid `pendingDraft` into `bindings.conversations[conversationId]`
+ * with `claimedDraftToken`, and clear `bindings.pendingDraft`.
+ *
+ * @param {{ conversationId: string, workspacePath?: string, allowOverwrite?: boolean, now?: Date | string | number }} [params]
+ * @param {object} [opts]
+ * @returns {{ claimed: boolean, draft: object | null, bindings: object }}
+ */
+export function claimPendingDraft(
+  { conversationId, workspacePath = '', allowOverwrite = false, now } = {},
+  opts = {},
+) {
+  const convId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (!convId) {
+    throw new Error('conversationId is required for claimPendingDraft');
+  }
+
+  const bindings = readBindings(opts);
+  const draft = bindings.pendingDraft;
+  const nowMs = coerceTimestampMs(now);
+
+  if (!draft) {
+    return { claimed: false, draft: null, bindings };
+  }
+
+  if (!isPendingDraftValid(draft, { workspacePath, now: nowMs })) {
+    // If expired globally (not merely a workspace mismatch), tidy up the stale draft.
+    if (!isPendingDraftValid(draft, { workspacePath: '', now: nowMs })) {
+      bindings.pendingDraft = null;
+      const saved = writeBindings(bindings, opts);
+      return { claimed: false, draft: null, bindings: saved };
+    }
+    return { claimed: false, draft: null, bindings };
+  }
+
+  const existingClaimer = findConversationClaimingDraft(bindings.conversations, draft.token);
+  if (existingClaimer) {
+    bindings.pendingDraft = null;
+    const saved = writeBindings(bindings, opts);
+    if (existingClaimer === convId) {
+      return { claimed: true, draft, bindings: saved };
+    }
+    return { claimed: false, draft: null, bindings: saved };
+  }
+
+  const existingConv = bindings.conversations[convId];
+  const hasExplicitPersona = Boolean(
+    existingConv &&
+      (Object.prototype.hasOwnProperty.call(existingConv, 'characterId') ||
+        Object.prototype.hasOwnProperty.call(existingConv, 'userId') ||
+        Object.prototype.hasOwnProperty.call(existingConv, 'mode')),
+  );
+  if (hasExplicitPersona && !allowOverwrite) {
+    return { claimed: false, draft: null, bindings };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const entry = existingConv ? { ...existingConv } : {};
+  for (const key of ['characterId', 'userId', 'mode']) {
+    if (Object.prototype.hasOwnProperty.call(draft, key) && draft[key] !== undefined) {
+      entry[key] = draft[key];
+    }
+  }
+  entry.claimedDraftToken = draft.token;
+  entry.updatedAt = nowIso;
+  bindings.conversations[convId] = entry;
+  bindings.pendingDraft = null;
+
+  const saved = writeBindings(bindings, opts);
+  return {
+    claimed: true,
+    draft,
     bindings: saved,
   };
 }
@@ -1153,7 +1492,10 @@ function normalizeSettings(raw) {
 
   return {
     version: 1,
-    language: typeof src.language === 'string' && src.language.trim() ? src.language.trim() : DEFAULT_SETTINGS.language,
+    language:
+      typeof src.language === 'string' && src.language.trim()
+        ? normalizeLanguage(src.language)
+        : DEFAULT_SETTINGS.language,
     chatBadgeStyle:
       src.chatBadgeStyle === 'native_collapsible' || src.chatBadgeStyle === 'inline_badge'
         ? src.chatBadgeStyle
@@ -1222,6 +1564,11 @@ function normalizeRuntime(conversationId, raw) {
     lastInteractionAt: typeof raw.lastInteractionAt === 'string' ? raw.lastInteractionAt : null,
     lastCompactMarker: typeof raw.lastCompactMarker === 'string' ? raw.lastCompactMarker : '',
     lastUserInput: typeof raw.lastUserInput === 'string' ? raw.lastUserInput : '',
+    lastDeliveryMode:
+      raw.lastDeliveryMode === 'plain' || raw.lastDeliveryMode === 'metadata'
+        ? raw.lastDeliveryMode
+        : '',
+    claimedDraftToken: typeof raw.claimedDraftToken === 'string' ? raw.claimedDraftToken : '',
     flashedMemoryIds: Array.isArray(raw.flashedMemoryIds)
       ? raw.flashedMemoryIds.map(String).filter(Boolean)
       : [],

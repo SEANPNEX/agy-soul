@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { writeHostEnvCache } from '../core/host-compat.mjs';
 import {
   addJournalEntry,
   savePairCoreMemory,
@@ -14,12 +15,15 @@ import {
 import { getPaths, safeConversationFilename } from '../core/paths.mjs';
 import {
   bumpReanchorToken,
+  claimPendingDraft,
   ensureDataStore,
+  readBindings,
   readRuntime,
   saveCard,
   savePair,
   saveSettings,
   setBindingScope,
+  setPendingDraft,
   writeRuntime,
 } from '../core/store.mjs';
 import {
@@ -107,6 +111,7 @@ describe('hooks/inject', () => {
   let tmpRoot;
   let dataDir;
   let dbDir;
+  let appDataDir;
   let storeOpts;
   let hookEnv;
 
@@ -114,10 +119,17 @@ describe('hooks/inject', () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-soul-inject-'));
     dataDir = path.join(tmpRoot, 'data');
     dbDir = path.join(tmpRoot, 'conversations');
+    appDataDir = path.join(tmpRoot, 'appdata');
     fs.mkdirSync(dbDir, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
     storeOpts = { dataDir };
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ANTIGRAVITY_LS_VERSION;
+    delete cleanEnv.ANTIGRAVITY_LS_ADDRESS;
+    delete cleanEnv.ANTIGRAVITY_APP_DATA_DIR;
+    delete cleanEnv.ANTIGRAVITY_AGENTAPI_EXE;
     hookEnv = {
-      ...process.env,
+      ...cleanEnv,
       AGY_SOUL_DATA_DIR: dataDir,
       AGY_SOUL_DB_DIR: dbDir,
     };
@@ -174,16 +186,18 @@ describe('hooks/inject', () => {
   function invoke(payload, extraOpts = {}) {
     return runPreInvocation(payload, {
       dataDir,
+      appDataDir,
       env: hookEnv,
       ...extraOpts,
     });
   }
 
-  it('builds Lock L4 output schema with inline_badge and omits metadata for native_collapsible', () => {
+  it('builds Lock L4 output schema with inline_badge and omits metadata for native_collapsible or allowMetadata=false', () => {
     const inlineOut = buildHookOutput({
       systemMessage: '<agy_soul>hello</agy_soul>',
       badgeMarkdown: '✨ **agy-soul** · 露娜',
       chatBadgeStyle: 'inline_badge',
+      allowMetadata: true,
     });
     assert.deepEqual(inlineOut, {
       injectSteps: [
@@ -195,6 +209,24 @@ describe('hooks/inject', () => {
         },
       ],
     });
+
+    // Host shield (allowMetadata=false) strictly omits metadata even for inline_badge
+    const shieldedOut = buildHookOutput({
+      systemMessage: '<agy_soul>hello</agy_soul>',
+      badgeMarkdown: '✨ **agy-soul** · 露娜',
+      chatBadgeStyle: 'inline_badge',
+      allowMetadata: false,
+    });
+    assert.deepEqual(shieldedOut, {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '<agy_soul>hello</agy_soul>',
+          },
+        },
+      ],
+    });
+    assert.equal('metadata' in shieldedOut.injectSteps[0].systemMessage, false);
 
     const nativeOut = buildHookOutput({
       systemMessage: '<agy_soul>hello</agy_soul>',
@@ -215,7 +247,7 @@ describe('hooks/inject', () => {
     assert.deepEqual(buildHookOutput({ systemMessage: '   ' }), {});
   });
 
-  it('emits full inject on first turn for inline_badge and native_collapsible, and never pollutes runtime on brand-new vanilla', () => {
+  it('emits full inject on first turn for native_collapsible default and inline_badge on 2.36.0, and never pollutes runtime on brand-new vanilla', () => {
     // Brand-new vanilla conversation -> {} and ZERO runtime file created
     const vanillaOut = invoke({
       conversationId: 'conv-vanilla',
@@ -227,9 +259,32 @@ describe('hooks/inject', () => {
     assert.deepEqual(vanillaOut, {});
     assert.equal(fs.existsSync(runtimeFilePath('conv-vanilla')), false);
 
-    // Activate global persona -> first turn full inject (inline_badge default)
+    // Activate global persona -> first turn full inject (native_collapsible default omits metadata)
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
     const t1 = '2026-11-29T01:00:00.000Z';
+    const outNative = invoke(
+      {
+        conversationId: 'conv-native-default',
+        cwd: '/ws/proj/',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        lastUserInput: '帮我设计状态机',
+      },
+      { now: t1 },
+    );
+    assert.equal(outNative.injectSteps.length, 1);
+    const msgNative = outNative.injectSteps[0].systemMessage;
+    assert.match(msgNative.systemMessage, /<agy_soul mode="companion">/);
+    assert.match(msgNative.systemMessage, /露娜/);
+    assert.match(msgNative.systemMessage, /旅人/);
+    assert.match(msgNative.systemMessage, /彼此互称搭档/);
+    assert.equal('metadata' in msgNative, false);
+    const rtNative = readRuntime('conv-native-default', storeOpts);
+    assert.equal(rtNative.active, true);
+    assert.equal(rtNative.lastDeliveryMode, 'plain');
+
+    // Switch chatBadgeStyle to inline_badge on 2.36.0 -> metadata.user_markdown is emitted
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
     const out1 = invoke(
       {
         conversationId: 'conv-1',
@@ -238,17 +293,28 @@ describe('hooks/inject', () => {
         initialNumSteps: 1,
         lastUserInput: '帮我设计状态机',
       },
-      { now: t1 },
+      { now: t1, hostVersion: '2.36.0' },
     );
 
     assert.equal(out1.injectSteps.length, 1);
     const msg1 = out1.injectSteps[0].systemMessage;
     assert.match(msg1.systemMessage, /<agy_soul mode="companion">/);
-    assert.match(msg1.systemMessage, /露娜/);
-    assert.match(msg1.systemMessage, /旅人/);
-    assert.match(msg1.systemMessage, /彼此互称搭档/);
     assert.match(msg1.metadata.user_markdown, /露娜 × 旅人/);
-    assert.match(msg1.metadata.user_markdown, /已激活/);
+    assert.match(msg1.metadata.user_markdown, /Active/);
+
+    // Explicit zh-CN language emits Chinese badge on 2.36.0
+    saveSettings({ chatBadgeStyle: 'inline_badge', language: 'zh-CN' }, storeOpts);
+    const outZh = invoke(
+      {
+        conversationId: 'conv-1-zh',
+        cwd: '/ws/proj/',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        lastUserInput: '你好',
+      },
+      { now: t1, hostVersion: '2.36.0' },
+    );
+    assert.match(outZh.injectSteps[0].systemMessage.metadata.user_markdown, /已激活/);
 
     const rt1 = readRuntime('conv-1', storeOpts);
     assert.equal(rt1.active, true);
@@ -260,22 +326,7 @@ describe('hooks/inject', () => {
     assert.equal(rt1.lastStepCount, 1);
     assert.equal(rt1.lastInteractionAt, t1);
     assert.equal(rt1.lastUserInput, '帮我设计状态机');
-
-    // Switch chatBadgeStyle to native_collapsible -> metadata must be omitted
-    saveSettings({ chatBadgeStyle: 'native_collapsible' }, storeOpts);
-    const out2 = invoke(
-      {
-        conversationId: 'conv-native',
-        cwd: '/ws/proj',
-        invocationNum: 0,
-        initialNumSteps: 1,
-        lastUserInput: 'hi',
-      },
-      { now: t1 },
-    );
-    assert.equal(out2.injectSteps.length, 1);
-    assert.match(out2.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
-    assert.equal('metadata' in out2.injectSteps[0].systemMessage, false);
+    assert.equal(rt1.lastDeliveryMode, 'metadata');
   });
 
   it('returns {} with ZERO disk write on same-turn tool loop (invocationNum = 1, 2) and updates state on steady-state new user turn', () => {
@@ -354,6 +405,7 @@ describe('hooks/inject', () => {
 
   it('re-injects full prompt when card body is edited or binding changes, and emits clear on pause or switch to vanilla', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
     const convId = 'conv-change';
 
     const initOut = invoke(
@@ -375,7 +427,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(editOut.injectSteps.length, 1);
     assert.match(editOut.injectSteps[0].systemMessage.systemMessage, /更新后的露娜/);
-    assert.match(editOut.injectSteps[0].systemMessage.metadata.user_markdown, /已切换/);
+    assert.match(editOut.injectSteps[0].systemMessage.metadata.user_markdown, /Switched/);
     const hash2 = readRuntime(convId, storeOpts).hash;
     assert.notEqual(hash2, hash1);
 
@@ -400,7 +452,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(pauseOut.injectSteps.length, 1);
     assert.match(pauseOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear>/);
-    assert.match(pauseOut.injectSteps[0].systemMessage.metadata.user_markdown, /暂停扮演/);
+    assert.match(pauseOut.injectSteps[0].systemMessage.metadata.user_markdown, /Persona paused/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
     assert.equal(readRuntime(convId, storeOpts).hash, '');
 
@@ -431,12 +483,13 @@ describe('hooks/inject', () => {
     );
     assert.equal(clearOut.injectSteps.length, 1);
     assert.match(clearOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear>/);
-    assert.match(clearOut.injectSteps[0].systemMessage.metadata.user_markdown, /已切换为原版助手/);
+    assert.match(clearOut.injectSteps[0].systemMessage.metadata.user_markdown, /Switched to vanilla assistant/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
   });
 
   it('triggers P1 full re-inject on reanchorToken bump without double-triggering', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
     const convId = 'conv-reanchor';
 
     invoke(
@@ -460,7 +513,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(reOut.injectSteps.length, 1);
     assert.match(reOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
-    assert.match(reOut.injectSteps[0].systemMessage.metadata.user_markdown, /已巩固灵魂/);
+    assert.match(reOut.injectSteps[0].systemMessage.metadata.user_markdown, /Re-anchored/);
 
     const rtAfter = readRuntime(convId, storeOpts);
     assert.equal(rtAfter.lastReanchorToken, 1);
@@ -476,6 +529,7 @@ describe('hooks/inject', () => {
 
   it('detects /compact via (a) SQLite steps step_type=23, (b) transcriptPath CHECKPOINT JSONL, and (c) initialNumSteps drop without double-triggering', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
 
     // --- (a) SQLite step_type = 23 ---
     const convSqlite = 'conv-compact-sqlite';
@@ -507,7 +561,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(compactA1.injectSteps.length, 1);
     assert.match(compactA1.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
-    assert.match(compactA1.injectSteps[0].systemMessage.metadata.user_markdown, /压缩后已重注/);
+    assert.match(compactA1.injectSteps[0].systemMessage.metadata.user_markdown, /Re-injected after compact/);
     assert.equal(readRuntime(convSqlite, storeOpts).lastCompactMarker, 'checkpoint:12');
 
     // Same checkpoint MUST NOT double-trigger on next turn
@@ -567,7 +621,7 @@ describe('hooks/inject', () => {
       { now: '2026-11-29T01:05:00.000Z' },
     );
     assert.equal(compactB1.injectSteps.length, 1);
-    assert.match(compactB1.injectSteps[0].systemMessage.metadata.user_markdown, /压缩后已重注/);
+    assert.match(compactB1.injectSteps[0].systemMessage.metadata.user_markdown, /Re-injected after compact/);
     assert.equal(readRuntime(convJsonl, storeOpts).lastCompactMarker, 'checkpoint:206');
 
     // Same checkpoint MUST NOT double-trigger
@@ -588,7 +642,7 @@ describe('hooks/inject', () => {
       { now: '2026-11-29T01:05:00.000Z' },
     );
     assert.equal(compactC1.injectSteps.length, 1);
-    assert.match(compactC1.injectSteps[0].systemMessage.metadata.user_markdown, /压缩后已重注/);
+    assert.match(compactC1.injectSteps[0].systemMessage.metadata.user_markdown, /Re-injected after compact/);
     assert.equal(readRuntime(convDrop, storeOpts).lastStepCount, 3);
 
     // Next turn with stepCount 5 >= 3 does NOT double-trigger
@@ -609,7 +663,10 @@ describe('hooks/inject', () => {
 
   it('handles periodic anchor, standalone reunion, and merged anchor+reunion triggers', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
-    saveSettings({ periodicAnchorTurns: 2, temporalAwareness: true, reunionGapMinutes: 240 }, storeOpts);
+    saveSettings(
+      { chatBadgeStyle: 'inline_badge', periodicAnchorTurns: 2, temporalAwareness: true, reunionGapMinutes: 240 },
+      storeOpts,
+    );
 
     const convId = 'conv-anchor-reunion';
     // Turn 1: full inject
@@ -636,8 +693,8 @@ describe('hooks/inject', () => {
     assert.match(msg3.systemMessage, /<agy_soul_anchor>/);
     assert.match(msg3.systemMessage, /旅人/);
     assert.doesNotMatch(msg3.systemMessage, /<context_time>/);
-    assert.match(msg3.metadata.user_markdown, /已补注轻锚点/);
-    assert.doesNotMatch(msg3.metadata.user_markdown, /久别重逢/);
+    assert.match(msg3.metadata.user_markdown, /Anchor reinforced/);
+    assert.doesNotMatch(msg3.metadata.user_markdown, /Reunion/);
     assert.equal(readRuntime(convId, storeOpts).turnsSinceAnchor, 0);
 
     // Turn 4 (5 hours later): turnsSinceAnchor becomes 1 (<2), reunion triggers standalone!
@@ -649,7 +706,7 @@ describe('hooks/inject', () => {
     const msg4 = t4.injectSteps[0].systemMessage;
     assert.match(msg4.systemMessage, /<context_time>/);
     assert.doesNotMatch(msg4.systemMessage, /<agy_soul_anchor>/);
-    assert.match(msg4.metadata.user_markdown, /久别重逢/);
+    assert.match(msg4.metadata.user_markdown, /Reunion/);
     assert.equal(readRuntime(convId, storeOpts).turnsSinceAnchor, 1);
 
     // Turn 5 (another 5 hours later): turnsSinceAnchor hits 2 AND reunion triggers -> MERGED into single systemMessage!
@@ -661,8 +718,8 @@ describe('hooks/inject', () => {
     const msg5 = t5.injectSteps[0].systemMessage;
     assert.match(msg5.systemMessage, /<agy_soul_anchor>/);
     assert.match(msg5.systemMessage, /<context_time>/);
-    assert.match(msg5.metadata.user_markdown, /已补注轻锚点/);
-    assert.match(msg5.metadata.user_markdown, /久别重逢/);
+    assert.match(msg5.metadata.user_markdown, /Anchor reinforced/);
+    assert.match(msg5.metadata.user_markdown, /Reunion/);
     assert.equal(readRuntime(convId, storeOpts).turnsSinceAnchor, 0);
   });
 
@@ -743,6 +800,7 @@ describe('hooks/inject', () => {
 
   it('supports Phase 2 memoryHook extension seam (snapshot hash/block, flashback with L11 guard, preserving Stop fields)', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
     const convId = 'conv-p2-seam';
 
     let snapshotVersion = 'snap-v1';
@@ -776,7 +834,7 @@ describe('hooks/inject', () => {
     assert.equal(out1.injectSteps.length, 1);
     assert.match(out1.injectSteps[0].systemMessage.systemMessage, /<soul_memory>/);
     assert.match(out1.injectSteps[0].systemMessage.systemMessage, /零依赖架构/);
-    assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /含灵魂记忆/);
+    assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /with Soul Memory/);
 
     // Simulate Stop hook setting Phase 2 fields in runtime
     const curRt = readRuntime(convId, storeOpts);
@@ -789,7 +847,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(out2.injectSteps.length, 1);
     assert.match(out2.injectSteps[0].systemMessage.systemMessage, /<soul_flashback>/);
-    assert.match(out2.injectSteps[0].systemMessage.metadata.user_markdown, /闪回一段旧回忆（1 条）/);
+    assert.match(out2.injectSteps[0].systemMessage.metadata.user_markdown, /Memory flashback \(1\)/);
     const rt2 = readRuntime(convId, storeOpts);
     assert.deepEqual(rt2.flashedMemoryIds, ['m_001']);
     assert.equal(rt2.turnsSinceReflection, 4);
@@ -949,6 +1007,7 @@ describe('hooks/inject', () => {
     setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
     saveSettings(
       {
+        chatBadgeStyle: 'inline_badge',
         memoryEnabled: true,
         memoryMaxChars: 3200,
         memoryRecentJournalCount: 1,
@@ -994,7 +1053,7 @@ describe('hooks/inject', () => {
     assert.match(sys1, /置顶约定/);
     assert.match(sys1, /核心状态机/);
     assert.equal(sys1.includes('WAL 锁竞争'), false);
-    assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /含灵魂记忆/);
+    assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /with Soul Memory/);
 
     // Turn 2: mentioning tag of ALREADY LOADED pinned/recent entry MUST NOT double-flashback
     const out2 = invoke(
@@ -1012,7 +1071,7 @@ describe('hooks/inject', () => {
     assert.equal(out3.injectSteps.length, 1);
     assert.match(out3.injectSteps[0].systemMessage.systemMessage, /<soul_flashback>/);
     assert.match(out3.injectSteps[0].systemMessage.systemMessage, /WAL 锁竞争/);
-    assert.match(out3.injectSteps[0].systemMessage.metadata.user_markdown, /闪回一段旧回忆（1 条）/);
+    assert.match(out3.injectSteps[0].systemMessage.metadata.user_markdown, /Memory flashback \(1\)/);
     assert.deepEqual(readRuntime(convId, storeOpts).flashedMemoryIds, [archivedEntry.id]);
 
     // Turn 4: bringing up the same archived topic with fresh wording MUST NOT flash a second time
@@ -1097,5 +1156,223 @@ describe('hooks/inject', () => {
     assert.equal(rtAfterMem.pendingReflection, false);
     assert.equal(rtAfterMem.pendingReflectionAt, '');
     assert.equal(rtAfterMem.turnsSinceReflection, 0);
+  });
+
+  it('activates Antigravity 2.37.0 metadata shield via hostVersion, env, and host-env.json cache even with legacy inline_badge', () => {
+    setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
+    const t1 = '2026-12-01T10:00:00.000Z';
+
+    // 1. Direct hostVersion='2.37.0' omits metadata and records lastDeliveryMode='plain'
+    const outDirect = invoke(
+      { conversationId: 'conv-237-direct', cwd: '/ws/p', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'hi' },
+      { now: t1, hostVersion: '2.37.0' },
+    );
+    assert.equal(outDirect.injectSteps.length, 1);
+    assert.match(outDirect.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
+    assert.equal('metadata' in outDirect.injectSteps[0].systemMessage, false);
+    assert.equal(readRuntime('conv-237-direct', storeOpts).lastDeliveryMode, 'plain');
+
+    // 2. env.ANTIGRAVITY_LS_VERSION='hub-2.37.0' triggers shield
+    const outEnv = invoke(
+      { conversationId: 'conv-237-env', cwd: '/ws/p', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'hi' },
+      { now: t1, env: { ...hookEnv, ANTIGRAVITY_LS_VERSION: 'hub-2.37.0' } },
+    );
+    assert.equal(outEnv.injectSteps.length, 1);
+    assert.equal('metadata' in outEnv.injectSteps[0].systemMessage, false);
+    assert.equal(readRuntime('conv-237-env', storeOpts).lastDeliveryMode, 'plain');
+
+    // 3. Cached host-env.json with 2.37.0 triggers shield when live env/daemon absent
+    writeHostEnvCache({ version: '2.37.0', rawVersion: 'hub-2.37.0', source: 'sidecar' }, storeOpts);
+    const outCache = invoke(
+      { conversationId: 'conv-237-cache', cwd: '/ws/p', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'hi' },
+      { now: t1 },
+    );
+    assert.equal(outCache.injectSteps.length, 1);
+    assert.equal('metadata' in outCache.injectSteps[0].systemMessage, false);
+    assert.equal(readRuntime('conv-237-cache', storeOpts).lastDeliveryMode, 'plain');
+
+    // 4. Explicit 2.36.0 still preserves inline_badge metadata and records lastDeliveryMode='metadata'
+    const out236 = invoke(
+      { conversationId: 'conv-236-ok', cwd: '/ws/p', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'hi' },
+      { now: t1, hostVersion: '2.36.0' },
+    );
+    assert.equal(out236.injectSteps.length, 1);
+    assert.match(out236.injectSteps[0].systemMessage.metadata.user_markdown, /露娜 × 旅人/);
+    assert.equal(readRuntime('conv-236-ok', storeOpts).lastDeliveryMode, 'metadata');
+  });
+
+  it('self-heals stuck legacy sessions on 2.37.0 without double-triggering on subsequent turns', () => {
+    setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    saveSettings({ chatBadgeStyle: 'inline_badge' }, storeOpts);
+
+    // Simulate a legacy session initialized under 2.36.0 / pre-fix 2.37.0 panic
+    // where runtime has active=true + matching hash, and lastDeliveryMode is '' (missing) or 'metadata'
+    const convId = 'conv-enening-greeting';
+    const outInit236 = invoke(
+      { conversationId: convId, cwd: '/ws/p', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'evening' },
+      { now: '2026-12-01T08:00:00.000Z', hostVersion: '2.36.0' },
+    );
+    assert.equal(outInit236.injectSteps.length, 1);
+    const legacyRt = readRuntime(convId, storeOpts);
+    assert.equal(legacyRt.lastDeliveryMode, 'metadata');
+
+    // On 2.36.0 steady turn -> no re-inject
+    const steady236 = invoke(
+      { conversationId: convId, cwd: '/ws/p', invocationNum: 0, initialNumSteps: 3, lastUserInput: 'still 236' },
+      { now: '2026-12-01T08:05:00.000Z', hostVersion: '2.36.0' },
+    );
+    assert.deepEqual(steady236, {});
+
+    // Simulate legacy runtime written before lastDeliveryMode existed (lastDeliveryMode = '')
+    writeRuntime(convId, { ...legacyRt, lastDeliveryMode: '' }, storeOpts);
+    assert.equal(readRuntime(convId, storeOpts).lastDeliveryMode, '');
+
+    // Next turn on 2.37.0 -> MUST force full re-inject WITHOUT metadata and set lastDeliveryMode='plain'
+    const healed = invoke(
+      { conversationId: convId, cwd: '/ws/p', invocationNum: 0, initialNumSteps: 5, lastUserInput: 'heal me' },
+      { now: '2026-12-01T08:10:00.000Z', hostVersion: '2.37.0' },
+    );
+    assert.equal(healed.injectSteps.length, 1);
+    assert.match(healed.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
+    assert.equal('metadata' in healed.injectSteps[0].systemMessage, false);
+    assert.equal(readRuntime(convId, storeOpts).lastDeliveryMode, 'plain');
+
+    // Subsequent turn on 2.37.0 -> steady state {} (no double-trigger!)
+    const steady237 = invoke(
+      { conversationId: convId, cwd: '/ws/p', invocationNum: 0, initialNumSteps: 7, lastUserInput: 'next' },
+      { now: '2026-12-01T08:15:00.000Z', hostVersion: '2.37.0' },
+    );
+    assert.deepEqual(steady237, {});
+  });
+
+  it('applies pendingDraft race-safely for new chats (read-only on bindings.json, prevents reuse & honors workspace/TTL/vanilla)', () => {
+    setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    const t0 = '2026-12-01T10:00:00.000Z';
+    const { draft } = setPendingDraft(
+      { patch: { characterId: 'sora', mode: 'immersive' }, workspacePath: '/ws/proj', ttlMs: 30 * 60 * 1000, now: t0 },
+      storeOpts,
+    );
+    const bindingsFile = getPaths(storeOpts).bindingsFile;
+    const rawBindingsBefore = fs.readFileSync(bindingsFile, 'utf8');
+
+    // Turn 1 of brand-new conversation in /ws/proj before Sidecar promotes draft
+    const out1 = invoke(
+      { conversationId: 'conv-draft-1', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 1, lastUserInput: '你好' },
+      { now: '2026-12-01T10:01:00.000Z' },
+    );
+    assert.equal(out1.injectSteps.length, 1);
+    assert.match(out1.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="immersive">/);
+    assert.match(out1.injectSteps[0].systemMessage.systemMessage, /茶馆掌柜苍/);
+    assert.equal(fs.readFileSync(bindingsFile, 'utf8'), rawBindingsBefore); // Strictly read-only on bindings.json!
+
+    const rt1 = readRuntime('conv-draft-1', storeOpts);
+    assert.equal(rt1.characterId, 'sora');
+    assert.equal(rt1.mode, 'immersive');
+    assert.equal(rt1.claimedDraftToken, draft.token);
+
+    // Turn 2 before Sidecar promotes draft: stays on sora via runtime.claimedDraftToken (steady state {})
+    const out2 = invoke(
+      { conversationId: 'conv-draft-1', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 3, lastUserInput: '继续' },
+      { now: '2026-12-01T10:02:00.000Z' },
+    );
+    assert.deepEqual(out2, {});
+
+    // Mismatched workspace ignores pendingDraft and falls back to global (luna)
+    const outOtherWs = invoke(
+      { conversationId: 'conv-other-ws', cwd: '/ws/different', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'hi' },
+      { now: '2026-12-01T10:02:30.000Z' },
+    );
+    assert.equal(outOtherWs.injectSteps.length, 1);
+    assert.match(outOtherWs.injectSteps[0].systemMessage.systemMessage, /露娜/);
+    assert.equal(readRuntime('conv-other-ws', storeOpts).claimedDraftToken, '');
+
+    // Sidecar promotes pendingDraft to conv-draft-1 -> Turn 3 remains steady-state {} (same hash)
+    const promoted = claimPendingDraft(
+      { conversationId: 'conv-draft-1', workspacePath: '/ws/proj', now: '2026-12-01T10:03:00.000Z' },
+      storeOpts,
+    );
+    assert.equal(promoted.claimed, true);
+    const out3 = invoke(
+      { conversationId: 'conv-draft-1', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 5, lastUserInput: '继续聊' },
+      { now: '2026-12-01T10:04:00.000Z' },
+    );
+    assert.deepEqual(out3, {});
+
+    // Simulated race: even if pendingDraft somehow lingered with same token already claimed by conv-draft-1,
+    // a different new conversation must NOT reuse it
+    const bNow = readBindings(storeOpts);
+    fs.writeFileSync(bindingsFile, JSON.stringify({ ...bNow, pendingDraft: draft }, null, 2), 'utf8');
+    const outSecondConv = invoke(
+      { conversationId: 'conv-draft-2', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'new' },
+      { now: '2026-12-01T10:05:00.000Z' },
+    );
+    assert.equal(outSecondConv.injectSteps.length, 1);
+    assert.match(outSecondConv.injectSteps[0].systemMessage.systemMessage, /露娜/);
+    assert.equal(readRuntime('conv-draft-2', storeOpts).claimedDraftToken, '');
+
+    // Explicit vanilla pendingDraft suppresses global persona cleanly and persists claimedDraftToken
+    const { draft: vanillaDraft } = setPendingDraft(
+      { patch: { characterId: null, userId: null }, workspacePath: '/ws/proj', ttlMs: 30 * 60 * 1000, now: '2026-12-01T10:10:00.000Z' },
+      storeOpts,
+    );
+    const outVanilla1 = invoke(
+      { conversationId: 'conv-draft-vanilla', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'plain' },
+      { now: '2026-12-01T10:11:00.000Z' },
+    );
+    assert.deepEqual(outVanilla1, {});
+    assert.equal(readRuntime('conv-draft-vanilla', storeOpts).claimedDraftToken, vanillaDraft.token);
+
+    // Expired pendingDraft is ignored -> falls back to global luna
+    const outExpired = invoke(
+      { conversationId: 'conv-draft-expired', cwd: '/ws/proj', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'late' },
+      { now: '2026-12-01T12:00:00.000Z' },
+    );
+    assert.equal(outExpired.injectSteps.length, 1);
+    assert.match(outExpired.injectSteps[0].systemMessage.systemMessage, /露娜/);
+  });
+
+  it('short-circuits transcript.jsonl fallback scan when SQLite steps table is readable with zero checkpoints', () => {
+    setBindingScope({ scope: 'global', patch: { characterId: 'luna', userId: 'traveler' } }, storeOpts);
+    const convId = 'conv-sqlite-shortcircuit';
+    createConversationDb(dbDir, convId, {
+      steps: [
+        { idx: 0, step_type: 14 },
+        { idx: 1, step_type: 15 },
+      ],
+    });
+    // Place a synthetic CHECKPOINT line in transcriptPath that would trigger if fallback ran unnecessarily
+    const fakeTranscript = path.join(tmpRoot, 'stale-transcript.jsonl');
+    fs.writeFileSync(
+      fakeTranscript,
+      `${JSON.stringify({ source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', step_index: 99 })}\n`,
+      'utf8',
+    );
+
+    // SQLite steps table was checked and had 0 checkpoints -> detectCompactMarker returns '' without reading transcript
+    assert.equal(
+      detectCompactMarker({ conversationId: convId, transcriptPath: fakeTranscript }, { env: hookEnv }),
+      '',
+    );
+
+    const out1 = invoke(
+      {
+        conversationId: convId,
+        cwd: '/ws/p',
+        invocationNum: 0,
+        initialNumSteps: 2,
+        transcriptPath: fakeTranscript,
+        lastUserInput: 'hi',
+      },
+      { now: '2026-12-01T10:00:00.000Z' },
+    );
+    assert.equal(out1.injectSteps.length, 1);
+    assert.equal(readRuntime(convId, storeOpts).lastCompactMarker, '');
+
+    // When SQLite DB does NOT exist, transcriptPath fallback still works
+    assert.equal(
+      detectCompactMarker({ conversationId: 'conv-no-db', transcriptPath: fakeTranscript }, { env: hookEnv }),
+      'checkpoint:99',
+    );
   });
 });
