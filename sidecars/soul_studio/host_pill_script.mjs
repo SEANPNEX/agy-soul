@@ -14,13 +14,16 @@ function safeJsonLiteral(value) {
 /**
  * Build the classic-JS IIFE served at `GET /host/<capToken>/pill.js`.
  *
- * @param {{ bridgeOrigin?: string, capToken?: string, rpcToken?: string }} [params]
+ * @param {{ bridgeOrigin?: string, capToken?: string, rpcToken?: string, pluginName?: string }} [params]
  * @returns {string}
  */
-export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken = '' } = {}) {
+export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken = '', pluginName = '' } = {}) {
   const cleanOrigin = String(bridgeOrigin || '').replace(/\/+$/, '');
   const cleanCap = String(capToken || '');
   const cleanRpc = String(rpcToken || '');
+  const rawPluginName = typeof pluginName === 'string' && pluginName.trim() ? pluginName.trim() : 'agy-soul';
+  const cleanPluginName = /^[a-z0-9][a-z0-9._-]{0,127}$/.test(rawPluginName) ? rawPluginName : 'agy-soul';
+  const escapedPluginPattern = cleanPluginName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   return `;(function () {
   'use strict';
@@ -38,6 +41,8 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
   var BRIDGE_ORIGIN = ${safeJsonLiteral(cleanOrigin)};
   var CAP_TOKEN = ${safeJsonLiteral(cleanCap)};
   var RPC_TOKEN = ${safeJsonLiteral(cleanRpc)};
+  var PLUGIN_NAME = ${safeJsonLiteral(cleanPluginName)};
+  var PLUGIN_PATTERN = ${safeJsonLiteral(escapedPluginPattern)};
   var BASE_URL = BRIDGE_ORIGIN + '/host/' + encodeURIComponent(CAP_TOKEN);
   var RPC_URL = BASE_URL + '/rpc';
   var EVENTS_URL = BASE_URL + '/events';
@@ -898,8 +903,9 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
     if (activationInFlight) return activationInFlight;
 
     var soulTitleRe = /soul\\s*studio/i;
-    var soulIdRe = /(agy-soul|soul_studio)/i;
-    var sidecarUriRe = /^sidecar:\\/\\/agy-soul\\/soul_studio/i;
+    var soulIdRe = new RegExp('(' + PLUGIN_PATTERN + '|agy-soul|soul_studio)', 'i');
+    var sidecarUriRe = new RegExp('^sidecar:\\/\\/(?:' + PLUGIN_PATTERN + '|agy-soul)\\/soul_studio', 'i');
+    var sidecarDataIdRe = new RegExp('^(?:' + PLUGIN_PATTERN + '|agy-soul)\\/soul_studio(?:$|[:\\/])', 'i');
     var pluginsMenuRe = /^\\s*(?:plugins|插件)(?:\\s*[›▸>→]|\\s*\\(\\d+\\)|\\s+\\d+)?\\s*$/i;
 
     var strictAuxExcluded =
@@ -946,7 +952,7 @@ export function buildHostPillScript({ bridgeOrigin = '', capToken = '', rpcToken
       if (excludeAllConversationView ? isExcludedFromAux(el) : isExcludedFromChatContent(el)) return false;
 
       var sidecarId = String((el.getAttribute && el.getAttribute('data-sidecar-id')) || '').trim();
-      if (sidecarId && /^agy-soul\\/soul_studio(?:$|[:/])/i.test(sidecarId)) return true;
+      if (sidecarId && sidecarDataIdRe.test(sidecarId)) return true;
 
       var dataUri = String((el.getAttribute && el.getAttribute('data-uri')) || '').trim();
       if (dataUri) {

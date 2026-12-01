@@ -1,4 +1,5 @@
 import { DEFAULT_LANGUAGE, normalizeLanguage, t } from './i18n.mjs';
+import { resolveInstalledPluginName } from './paths.mjs';
 import { buildContextTimeBlock, buildReunionWhisper } from './temporal.mjs';
 
 const CJK_REGEX = /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/g;
@@ -260,16 +261,33 @@ export function compileFlashbackPrompt(flashbackText, { resolved = null } = {}) 
   return `<soul_flashback>\n脑海里自然闪过一段旧回忆${charHint}（仅在自然契合语境时轻描淡写呼应，切勿生硬背诵）：\n${trimmed}\n</soul_flashback>`;
 }
 
-const SOUL_STUDIO_BADGE_LINK = '[Soul Studio](sidecar://agy-soul/soul_studio/)';
+/**
+ * Build the clickable Soul Studio sidecar link using the active installed plugin name.
+ *
+ * @param {string} [pluginName]
+ * @returns {string}
+ */
+export function buildSoulStudioBadgeLink(pluginName = '') {
+  const effectiveName = resolveInstalledPluginName({ pluginName });
+  return `[Soul Studio](sidecar://${effectiveName}/soul_studio/)`;
+}
 
 /**
  * Compile compact user-facing inline badge markdown for `metadata.user_markdown`.
  *
- * @param {{ type: 'full' | 'clear' | 'anchor' | 'reunion' | 'flashback', resolved?: object | null, reason?: string, extra?: Record<string, any>, lang?: string }} params
+ * @param {{ type: 'full' | 'clear' | 'anchor' | 'reunion' | 'flashback', resolved?: object | null, reason?: string, extra?: Record<string, any>, lang?: string, pluginName?: string }} params
  * @returns {string}
  */
-export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra = {}, lang = DEFAULT_LANGUAGE } = {}) {
+export function compileBadgeMarkdown({
+  type,
+  resolved = null,
+  reason = '',
+  extra = {},
+  lang = DEFAULT_LANGUAGE,
+  pluginName = '',
+} = {}) {
   const effectiveLang = normalizeLanguage(lang);
+  const studioBadgeLink = buildSoulStudioBadgeLink(pluginName);
   const names = [resolved?.character?.name, resolved?.user?.name].filter(Boolean);
   const pair = names.length > 0 ? names.join(' × ') : t('app.vanilla', {}, effectiveLang);
   const mode =
@@ -289,12 +307,12 @@ export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra
               ? 'badge.full.switch'
               : 'badge.full.init';
     const memSuffix = extra?.memoryIncluded ? t('badge.full.memorySuffix', {}, effectiveLang) : '';
-    return `${t(reasonKey, { pair, mode, extra: memSuffix }, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+    return `${t(reasonKey, { pair, mode, extra: memSuffix }, effectiveLang)} · ${studioBadgeLink}`;
   }
 
   if (type === 'clear') {
     const key = reason === 'paused' ? 'badge.clear.paused' : 'badge.clear.default';
-    return `${t(key, {}, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+    return `${t(key, {}, effectiveLang)} · ${studioBadgeLink}`;
   }
 
   if (type === 'anchor') {
@@ -315,5 +333,5 @@ export function compileBadgeMarkdown({ type, resolved = null, reason = '', extra
     return t('badge.flashback', { pair, count }, effectiveLang);
   }
 
-  return `${t('badge.full.init', { pair, mode, extra: '' }, effectiveLang)} · ${SOUL_STUDIO_BADGE_LINK}`;
+  return `${t('badge.full.init', { pair, mode, extra: '' }, effectiveLang)} · ${studioBadgeLink}`;
 }

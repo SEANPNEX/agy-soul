@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   applyMacros,
+  buildSoulStudioBadgeLink,
   classifyTokenBudget,
   compileAnchorPrompt,
   compileBadgeMarkdown,
@@ -10,6 +14,7 @@ import {
   compileReunionPrompt,
   estimateTokens,
 } from '../core/compiler.mjs';
+import { resolveInstalledPluginName } from '../core/paths.mjs';
 import {
   DEFAULT_LANGUAGE,
   MESSAGES,
@@ -310,5 +315,29 @@ describe('core/compiler & core/i18n', () => {
       (k) => !intentionalCjkKeys.has(k) && /[\u4e00-\u9fff]/.test(MESSAGES.en[k]),
     );
     assert.deepEqual(leakedEnKeys, [], `Unexpected CJK in MESSAGES.en: ${leakedEnKeys.join(', ')}`);
+  });
+
+  it('resolves installed pluginName dynamically for scoped installs in badges and paths', () => {
+    assert.equal(buildSoulStudioBadgeLink(), '[Soul Studio](sidecar://agy-soul/soul_studio/)');
+    assert.equal(
+      buildSoulStudioBadgeLink('sparkbubble--agy-soul'),
+      '[Soul Studio](sidecar://sparkbubble--agy-soul/soul_studio/)',
+    );
+    assert.ok(
+      compileBadgeMarkdown({
+        type: 'full',
+        resolved: SAMPLE_COMPANION_RESOLVED,
+        pluginName: 'sparkbubble--agy-soul',
+      }).includes('[Soul Studio](sidecar://sparkbubble--agy-soul/soul_studio/)'),
+    );
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-soul-name-'));
+    try {
+      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ name: 'sparkbubble--agy-soul' }), 'utf8');
+      assert.equal(resolveInstalledPluginName({ pluginRoot: tmpRoot }), 'sparkbubble--agy-soul');
+      assert.equal(resolveInstalledPluginName({ pluginRoot: path.join(tmpRoot, 'missing') }), 'agy-soul');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

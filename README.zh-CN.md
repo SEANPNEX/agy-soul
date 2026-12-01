@@ -1,6 +1,6 @@
 # `agy-soul` · Soul Studio 灵魂人格插件
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.1-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.5-brightgreen.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-orange.svg)](#核心特性)
@@ -67,7 +67,15 @@
 
 `agy-soul` 采用**纯拷贝安装（Pure Copy）**到 `~/.gemini/config/plugins/agy-soul`，安装完成后无需保留源码目录，并支持在半屏面板内一键检查并自动升级到最新上游版本。
 
-### 方式一：通过 Git 克隆安装（推荐）
+### 方式一：通过 AGY Market 市场安装（推荐）
+
+如果你已安装 [AGY Market](https://github.com/azwosile/agy-market)，可在 AGY Market 侧边栏（`[AGY Market](sidecar://agy-market/market_pane/)`）直接搜索 **`agy-soul`** 或 **`Soul Studio`** 一键安全安装与更新；也可通过命令行安装：
+
+```bash
+npx --yes github:azwosile/agy-market add https://github.com/SparkBubble/agy-soul
+```
+
+### 方式二：通过 Git 克隆安装
 
 ```bash
 git clone https://github.com/SparkBubble/agy-soul.git
@@ -80,7 +88,7 @@ node scripts/install.mjs
 node scripts/install.mjs --status
 ```
 
-### 方式二：下载 Release 压缩包安装
+### 方式三：下载 Release 压缩包安装
 
 1. 从 [GitHub Releases](https://github.com/SparkBubble/agy-soul/releases) 下载最新 `agy-soul` 压缩包并解压。
 2. 在解压后的目录中执行：

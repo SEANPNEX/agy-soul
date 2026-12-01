@@ -63,6 +63,8 @@ export const RUNTIME_ENTRIES = Object.freeze([
   'skills',
   'scripts',
   'README.md',
+  'README.zh-CN.md',
+  'LICENSE',
 ]);
 
 export const REQUIRED_RUNTIME_ENTRIES = Object.freeze([
@@ -1467,6 +1469,38 @@ export function createUpdater({
         const src = path.join(extractedPluginRoot, rel);
         if (!fs.existsSync(src)) continue;
         fs.cpSync(src, path.join(stageDir, rel), { recursive: true, dereference: true });
+      }
+
+      // Preserve scoped isolation identity (e.g. `sparkbubble--agy-soul`) when updating in-place
+      const currentLocalManifest = readLocalManifest();
+      const scopedLocalName =
+        typeof currentLocalManifest?.name === 'string' &&
+        currentLocalManifest.name.trim() &&
+        currentLocalManifest.name.trim() !== PLUGIN_NAME &&
+        /^[a-z0-9][a-z0-9._-]{0,127}$/.test(currentLocalManifest.name.trim())
+          ? currentLocalManifest.name.trim()
+          : '';
+      if (scopedLocalName) {
+        const stagedManifestPath = path.join(stageDir, 'plugin.json');
+        const stagedManifest = safeReadJsonSync(stagedManifestPath, null);
+        if (stagedManifest && typeof stagedManifest === 'object') {
+          stagedManifest.name = scopedLocalName;
+          if (!stagedManifest.displayName) {
+            stagedManifest.displayName = currentLocalManifest.displayName || PLUGIN_NAME;
+          }
+          atomicWriteJsonSync(stagedManifestPath, stagedManifest);
+        }
+        for (const mdRel of ['skills/soul/SKILL.md', 'README.md', 'README.zh-CN.md']) {
+          const mdPath = path.join(stageDir, mdRel);
+          if (!fs.existsSync(mdPath)) continue;
+          const prevMd = fs.readFileSync(mdPath, 'utf8');
+          const nextMd = prevMd
+            .replace(/customization:\/\/agy-soul(?=[)\s"'`]|$)/g, `customization://${scopedLocalName}`)
+            .replace(/sidecar:\/\/agy-soul\//g, `sidecar://${scopedLocalName}/`);
+          if (nextMd !== prevMd) {
+            fs.writeFileSync(mdPath, nextMd, 'utf8');
+          }
+        }
       }
 
       // 5. Back up current runtime entries from pluginRoot (never touching user data)

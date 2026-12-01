@@ -1,6 +1,6 @@
 # `agy-soul` · Soul Studio Persona Plugin
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.1-blue.svg)](https://github.com/SparkBubble/agy-soul/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.5-brightgreen.svg)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-orange.svg)](#key-features)
@@ -67,7 +67,15 @@ Author Character cards, User profile cards, and Character × User relationship n
 
 `agy-soul` uses **Pure Copy** installation to `~/.gemini/config/plugins/agy-soul`. Once installed, you do not need to keep the source repository around, and you can check for and apply upstream releases directly inside Soul Studio.
 
-### Option 1: Install via Git Clone (Recommended)
+### Option 1: Install via AGY Market (Recommended)
+
+If you have [AGY Market](https://github.com/azwosile/agy-market) installed, search for **`agy-soul`** (or **`Soul Studio`**) in the AGY Market Sidebar (`[AGY Market](sidecar://agy-market/market_pane/)`) for one-click verified installation and updates, or install directly via CLI:
+
+```bash
+npx --yes github:azwosile/agy-market add https://github.com/SparkBubble/agy-soul
+```
+
+### Option 2: Install via Git Clone
 
 ```bash
 git clone https://github.com/SparkBubble/agy-soul.git
@@ -80,7 +88,7 @@ node scripts/install.mjs
 node scripts/install.mjs --status
 ```
 
-### Option 2: Install from a Release Archive
+### Option 3: Install from a Release Archive
 
 1. Download and extract the latest `agy-soul` archive from [GitHub Releases](https://github.com/SparkBubble/agy-soul/releases).
 2. Run inside the extracted directory:

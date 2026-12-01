@@ -5,6 +5,15 @@ All notable changes to `agy-soul` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-01
+
+### Added
+- **Bilingual README & AGY Market Install Guide**: Published English `README.md` alongside `README.zh-CN.md` and documented installation via AGY Market (`agy-soul` / `Soul Studio`).
+- **Dynamic Installed Plugin Name Resolution (`core/paths.mjs`, `core/compiler.mjs`, `sidecars/soul_studio/`)**: Added `resolveInstalledPluginName` and `buildSoulStudioBadgeLink` so inline sidecar badges, composer pill deep-link matching, and built-in self-updates automatically preserve and honor scoped install names (e.g. `sparkbubble--agy-soul`) alongside native `agy-soul`.
+
+### Changed
+- **Expanded `RUNTIME_ENTRIES` (`core/updater.mjs`)**: Included `README.zh-CN.md` and `LICENSE` in pure-copy installs and in-panel atomic updates.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

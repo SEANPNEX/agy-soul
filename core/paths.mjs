@@ -1,6 +1,61 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const DEFAULT_PLUGIN_NAME = 'agy-soul';
+const SAFE_PLUGIN_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const pluginNameCache = new Map();
+
+/**
+ * Resolve the installed plugin directory / manifest name dynamically so scoped
+ * installs (e.g. `sparkbubble--agy-soul`) keep working alongside native `agy-soul`.
+ *
+ * @param {{ pluginName?: string, pluginRoot?: string, env?: Record<string, string | undefined>, bypassCache?: boolean }} [opts]
+ * @returns {string}
+ */
+export function resolveInstalledPluginName(opts = {}) {
+  const explicit = typeof opts?.pluginName === 'string' ? opts.pluginName.trim() : '';
+  if (explicit && SAFE_PLUGIN_NAME_REGEX.test(explicit)) {
+    return explicit;
+  }
+
+  const envName = typeof opts?.env?.ANTIGRAVITY_PLUGIN_NAME === 'string' ? opts.env.ANTIGRAVITY_PLUGIN_NAME.trim() : '';
+  if (envName && SAFE_PLUGIN_NAME_REGEX.test(envName)) {
+    return envName;
+  }
+
+  const absRoot =
+    typeof opts?.pluginRoot === 'string' && opts.pluginRoot.trim()
+      ? path.resolve(opts.pluginRoot.trim())
+      : DEFAULT_PLUGIN_ROOT;
+
+  if (!opts?.bypassCache && pluginNameCache.has(absRoot)) {
+    return pluginNameCache.get(absRoot);
+  }
+
+  let resolved = DEFAULT_PLUGIN_NAME;
+  try {
+    const manifestPath = path.join(absRoot, 'plugin.json');
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const candidate = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+      if (candidate && SAFE_PLUGIN_NAME_REGEX.test(candidate)) {
+        resolved = candidate;
+      }
+    }
+  } catch {
+    resolved = DEFAULT_PLUGIN_NAME;
+  }
+
+  if (!opts?.bypassCache) {
+    if (pluginNameCache.size >= 32) pluginNameCache.clear();
+    pluginNameCache.set(absRoot, resolved);
+  }
+  return resolved;
+}
 
 export const ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const AVATAR_FILENAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\.(png|jpg|jpeg|webp|svg)$/;

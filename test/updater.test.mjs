@@ -973,3 +973,56 @@ test('applyUpdate invokes tar with relative archive/extract args and cwd=workDir
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('applyUpdate preserves scoped plugin identity and rewrites SKILL links on scoped installs', async () => {
+  const tmp = makeTempDir('agy-soul-scoped-update-');
+  try {
+    const pluginRoot = path.join(tmp, 'plugins', 'sparkbubble--agy-soul');
+    const buildParent = path.join(tmp, 'release-build');
+    const releaseTree = path.join(buildParent, 'agy-soul-0.2.1');
+
+    createFakePluginTree(pluginRoot, { version: '0.2.0', name: 'sparkbubble--agy-soul' });
+    createFakePluginTree(releaseTree, { version: '0.2.1', name: 'agy-soul', extraMarker: 'v0.2.1' });
+    fs.mkdirSync(path.join(releaseTree, 'skills', 'soul'), { recursive: true });
+    fs.writeFileSync(
+      path.join(releaseTree, 'skills', 'soul', 'SKILL.md'),
+      '[Soul Studio](sidecar://agy-soul/soul_studio/) · [agy-soul](customization://agy-soul)\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(releaseTree, 'README.zh-CN.md'), '# 中文文档\n', 'utf8');
+    fs.writeFileSync(path.join(releaseTree, 'LICENSE'), 'MIT\n', 'utf8');
+
+    const tarballBuf = createTarGzBuffer(buildParent, 'agy-soul-0.2.1');
+    const updater = createUpdater({
+      pluginRoot,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/releases/latest')) {
+          return mockJsonResponse({
+            tag_name: 'v0.2.1',
+            assets: [
+              {
+                name: 'agy-soul-v0.2.1.tar.gz',
+                browser_download_url: 'https://github.com/SparkBubble/agy-soul/releases/download/v0.2.1/agy-soul-v0.2.1.tar.gz',
+              },
+            ],
+          });
+        }
+        return mockBinaryResponse(tarballBuf);
+      },
+    });
+
+    const res = await updater.applyUpdate();
+    assert.equal(res.ok, true);
+    assert.equal(res.toVersion, '0.2.1');
+    const updatedManifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8'));
+    assert.equal(updatedManifest.name, 'sparkbubble--agy-soul');
+    assert.equal(updatedManifest.version, '0.2.1');
+    const updatedSkill = fs.readFileSync(path.join(pluginRoot, 'skills', 'soul', 'SKILL.md'), 'utf8');
+    assert.ok(updatedSkill.includes('sidecar://sparkbubble--agy-soul/soul_studio/'));
+    assert.ok(updatedSkill.includes('customization://sparkbubble--agy-soul'));
+    assert.equal(fs.existsSync(path.join(pluginRoot, 'README.zh-CN.md')), true);
+    assert.equal(fs.existsSync(path.join(pluginRoot, 'LICENSE')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

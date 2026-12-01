@@ -9,7 +9,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeLanguage } from '../../core/i18n.mjs';
-import { resolveAppDataDir } from '../../core/paths.mjs';
+import { resolveAppDataDir, resolveInstalledPluginName } from '../../core/paths.mjs';
 import { buildHostPillScript } from './host_pill_script.mjs';
 
 const DEFAULT_FALLBACK_CDP_PORT = 9339;
@@ -826,9 +826,12 @@ export function createPillBridge({
   controller,
   env = process.env,
   enabled = true,
+  pluginName = '',
+  pluginRoot = '',
   onIntent = null,
   cdpDeps = null,
 } = {}) {
+  const resolvedPluginName = resolveInstalledPluginName({ pluginName, pluginRoot, env });
   const deps = cdpDeps && typeof cdpDeps === 'object' ? cdpDeps : {};
   const nowFn = typeof deps.now === 'function' ? deps.now : () => Date.now();
   const reattachIntervalMs =
@@ -1337,6 +1340,7 @@ export function createPillBridge({
         bridgeOrigin: bridgeUrl,
         capToken,
         rpcToken,
+        pluginName: resolvedPluginName,
       });
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',

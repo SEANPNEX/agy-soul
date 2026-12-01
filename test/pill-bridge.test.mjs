@@ -2205,4 +2205,16 @@ describe('Option A+B: store setting, compiler badge link, CDP pill bridge & host
       await bridge.stop();
     }
   });
+
+  it('matches both scoped pluginName and default agy-soul sidecar elements in buildHostPillScript', () => {
+    const script = buildHostPillScript({
+      bridgeOrigin: 'http://127.0.0.1:45555',
+      capToken: 'c'.repeat(64),
+      rpcToken: 'r'.repeat(64),
+      pluginName: 'sparkbubble--agy-soul',
+    });
+    assert.doesNotThrow(() => new vm.Script(script));
+    assert.ok(script.includes('sparkbubble--agy-soul'));
+    assert.ok(script.includes('PLUGIN_PATTERN'));
+  });
 });
