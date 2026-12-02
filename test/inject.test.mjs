@@ -442,16 +442,17 @@ describe('hooks/inject', () => {
     );
     assert.equal(switchOut.injectSteps.length, 1);
     assert.match(switchOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="immersive">/);
+    assert.match(switchOut.injectSteps[0].systemMessage.systemMessage, /<transition reason="switch">/);
     assert.match(switchOut.injectSteps[0].systemMessage.systemMessage, /茶馆掌柜苍/);
 
-    // 3. Pause conversation -> emits clear exit message with paused badge
+    // 3. Pause conversation -> emits clear exit message with paused reason & badge
     setBindingScope({ scope: 'conversation', conversationId: convId, patch: { paused: true } }, storeOpts);
     const pauseOut = invoke(
       { conversationId: convId, cwd: '/ws/p', invocationNum: 0, initialNumSteps: 7, lastUserInput: '暂停扮演' },
       { now: '2026-11-29T01:06:00.000Z' },
     );
     assert.equal(pauseOut.injectSteps.length, 1);
-    assert.match(pauseOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear\b/);
+    assert.match(pauseOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear reason="paused">/);
     assert.match(pauseOut.injectSteps[0].systemMessage.metadata.user_markdown, /Persona paused/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
     assert.equal(readRuntime(convId, storeOpts).hash, '');
@@ -482,7 +483,7 @@ describe('hooks/inject', () => {
       { now: '2026-11-29T01:12:00.000Z' },
     );
     assert.equal(clearOut.injectSteps.length, 1);
-    assert.match(clearOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear\b/);
+    assert.match(clearOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear reason="default">/);
     assert.match(clearOut.injectSteps[0].systemMessage.metadata.user_markdown, /Switched to vanilla assistant/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
   });
@@ -513,6 +514,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(reOut.injectSteps.length, 1);
     assert.match(reOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
+    assert.match(reOut.injectSteps[0].systemMessage.systemMessage, /<transition reason="reanchor">/);
     assert.match(reOut.injectSteps[0].systemMessage.metadata.user_markdown, /Re-anchored/);
 
     const rtAfter = readRuntime(convId, storeOpts);
@@ -561,6 +563,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(compactA1.injectSteps.length, 1);
     assert.match(compactA1.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
+    assert.match(compactA1.injectSteps[0].systemMessage.systemMessage, /<transition reason="compact">/);
     assert.match(compactA1.injectSteps[0].systemMessage.metadata.user_markdown, /Re-injected after compact/);
     assert.equal(readRuntime(convSqlite, storeOpts).lastCompactMarker, 'checkpoint:12');
 
@@ -1235,6 +1238,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(healed.injectSteps.length, 1);
     assert.match(healed.injectSteps[0].systemMessage.systemMessage, /<agy_soul mode="companion">/);
+    assert.match(healed.injectSteps[0].systemMessage.systemMessage, /<transition reason="recover">/);
     assert.equal('metadata' in healed.injectSteps[0].systemMessage, false);
     assert.equal(readRuntime(convId, storeOpts).lastDeliveryMode, 'plain');
 
