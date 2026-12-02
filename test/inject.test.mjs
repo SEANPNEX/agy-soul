@@ -451,7 +451,7 @@ describe('hooks/inject', () => {
       { now: '2026-11-29T01:06:00.000Z' },
     );
     assert.equal(pauseOut.injectSteps.length, 1);
-    assert.match(pauseOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear>/);
+    assert.match(pauseOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear\b/);
     assert.match(pauseOut.injectSteps[0].systemMessage.metadata.user_markdown, /Persona paused/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
     assert.equal(readRuntime(convId, storeOpts).hash, '');
@@ -482,7 +482,7 @@ describe('hooks/inject', () => {
       { now: '2026-11-29T01:12:00.000Z' },
     );
     assert.equal(clearOut.injectSteps.length, 1);
-    assert.match(clearOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear>/);
+    assert.match(clearOut.injectSteps[0].systemMessage.systemMessage, /<agy_soul_clear\b/);
     assert.match(clearOut.injectSteps[0].systemMessage.metadata.user_markdown, /Switched to vanilla assistant/);
     assert.equal(readRuntime(convId, storeOpts).active, false);
   });
@@ -690,7 +690,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(t3.injectSteps.length, 1);
     const msg3 = t3.injectSteps[0].systemMessage;
-    assert.match(msg3.systemMessage, /<agy_soul_anchor>/);
+    assert.match(msg3.systemMessage, /<agy_soul_anchor\b/);
     assert.match(msg3.systemMessage, /旅人/);
     assert.doesNotMatch(msg3.systemMessage, /<context_time>/);
     assert.match(msg3.metadata.user_markdown, /Anchor reinforced/);
@@ -705,7 +705,7 @@ describe('hooks/inject', () => {
     assert.equal(t4.injectSteps.length, 1);
     const msg4 = t4.injectSteps[0].systemMessage;
     assert.match(msg4.systemMessage, /<context_time>/);
-    assert.doesNotMatch(msg4.systemMessage, /<agy_soul_anchor>/);
+    assert.doesNotMatch(msg4.systemMessage, /<agy_soul_anchor\b/);
     assert.match(msg4.metadata.user_markdown, /Reunion/);
     assert.equal(readRuntime(convId, storeOpts).turnsSinceAnchor, 1);
 
@@ -716,7 +716,7 @@ describe('hooks/inject', () => {
     );
     assert.equal(t5.injectSteps.length, 1);
     const msg5 = t5.injectSteps[0].systemMessage;
-    assert.match(msg5.systemMessage, /<agy_soul_anchor>/);
+    assert.match(msg5.systemMessage, /<agy_soul_anchor\b/);
     assert.match(msg5.systemMessage, /<context_time>/);
     assert.match(msg5.metadata.user_markdown, /Anchor reinforced/);
     assert.match(msg5.metadata.user_markdown, /Reunion/);
