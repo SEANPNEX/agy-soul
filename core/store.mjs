@@ -28,6 +28,7 @@ export const CARD_KINDS = Object.freeze(['character', 'user']);
 export const VALID_MODES = Object.freeze(['companion', 'immersive']);
 export const MAX_FAVORITES = 12;
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+export const MAX_CARD_BACKUPS = 20;
 export const INHERIT_SENTINEL = '__inherit__';
 export const DEFAULT_PENDING_DRAFT_TTL_MS = 30 * 60 * 1000;
 
@@ -140,6 +141,9 @@ export function createDefaultRuntime(conversationId = '', workspacePath = '') {
     lastCompactMarker: '',
     lastUserInput: '',
     lastDeliveryMode: '',
+    lastFullInjectStep: -1,
+    lastFullInjectVerified: false,
+    dropRetryCount: 0,
     claimedDraftToken: '',
     // Phase 2 fields
     flashedMemoryIds: [],
@@ -776,6 +780,57 @@ function detectSafeImageFormat(buf) {
   throw new Error('Unsupported or invalid avatar image format (expected PNG, JPEG, WebP, or safe SVG)');
 }
 
+function decodeValidatedImage({ base64, mimeType = '', label = 'Avatar' } = {}) {
+  if (typeof base64 !== 'string' || !base64.trim()) {
+    throw new Error(`${label} base64 payload is required`);
+  }
+
+  let dataPart = base64.trim();
+  let embeddedMime = '';
+  const dataUrlMatch = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(dataPart);
+  if (dataUrlMatch) {
+    embeddedMime = dataUrlMatch[1];
+    dataPart = dataUrlMatch[2];
+  }
+  const cleanB64 = dataPart.replace(/\s+/g, '');
+  if (cleanB64.length > Math.ceil((MAX_AVATAR_BYTES * 4) / 3) + 16) {
+    throw new Error(`${label} exceeds maximum size of ${MAX_AVATAR_BYTES} bytes (2MB)`);
+  }
+
+  const buf = Buffer.from(cleanB64, 'base64');
+  if (buf.length === 0) {
+    throw new Error(`${label} payload decoded to empty buffer`);
+  }
+  if (buf.length > MAX_AVATAR_BYTES) {
+    throw new Error(`${label} exceeds maximum size of ${MAX_AVATAR_BYTES} bytes (2MB)`);
+  }
+
+  const detected = detectSafeImageFormat(buf);
+  const declared = normalizeDeclaredMime(mimeType || embeddedMime);
+  if (declared && declared !== detected.mimeType) {
+    throw new Error(`${label} MIME type mismatch: declared ${declared}, detected ${detected.mimeType}`);
+  }
+
+  return { buf, ext: detected.ext, mimeType: detected.mimeType };
+}
+
+function resolveWhitelistedImage(fileName, dirPath, validator) {
+  if (!validator(fileName)) {
+    return null;
+  }
+  try {
+    const candidate = assertPathInside(dirPath, path.join(dirPath, fileName));
+    if (fs.existsSync(candidate) && fs.existsSync(dirPath)) {
+      const realRoot = fs.realpathSync(dirPath);
+      const realTarget = fs.realpathSync(candidate);
+      assertPathInside(realRoot, realTarget);
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate and atomically save an avatar for a card, cleaning stale extensions
  * and updating the card frontmatter `avatar` field.
@@ -792,46 +847,19 @@ export function saveAvatar({ kind, id, mimeType = '', base64 }, opts = {}) {
   if (!card) {
     throw new Error(`Card not found: ${kind}/${id}`);
   }
-  if (typeof base64 !== 'string' || !base64.trim()) {
-    throw new Error('Avatar base64 payload is required');
-  }
 
-  let dataPart = base64.trim();
-  let embeddedMime = '';
-  const dataUrlMatch = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(dataPart);
-  if (dataUrlMatch) {
-    embeddedMime = dataUrlMatch[1];
-    dataPart = dataUrlMatch[2];
-  }
-  const cleanB64 = dataPart.replace(/\s+/g, '');
-  if (cleanB64.length > Math.ceil((MAX_AVATAR_BYTES * 4) / 3) + 16) {
-    throw new Error(`Avatar exceeds maximum size of ${MAX_AVATAR_BYTES} bytes (2MB)`);
-  }
-
-  const buf = Buffer.from(cleanB64, 'base64');
-  if (buf.length === 0) {
-    throw new Error('Avatar payload decoded to empty buffer');
-  }
-  if (buf.length > MAX_AVATAR_BYTES) {
-    throw new Error(`Avatar exceeds maximum size of ${MAX_AVATAR_BYTES} bytes (2MB)`);
-  }
-
-  const detected = detectSafeImageFormat(buf);
-  const declared = normalizeDeclaredMime(mimeType || embeddedMime);
-  if (declared && declared !== detected.mimeType) {
-    throw new Error(`Avatar MIME type mismatch: declared ${declared}, detected ${detected.mimeType}`);
-  }
+  const { buf, ext, mimeType: detectedMime } = decodeValidatedImage({ base64, mimeType, label: 'Avatar' });
 
   const paths = getPaths(opts);
   ensureDirSync(paths.avatarsDir);
-  const fileName = `${kind}-${id}.${detected.ext}`;
+  const fileName = `${kind}-${id}.${ext}`;
   const filePath = assertPathInside(paths.avatarsDir, path.join(paths.avatarsDir, fileName));
   atomicWriteFileSync(filePath, buf);
 
   // Clean stale extensions for <kind>-<id>.*
   const exts = ['png', 'jpg', 'jpeg', 'webp', 'svg'];
   for (const otherExt of exts) {
-    if (otherExt === detected.ext) continue;
+    if (otherExt === ext) continue;
     const stalePath = assertPathInside(paths.avatarsDir, path.join(paths.avatarsDir, `${kind}-${id}.${otherExt}`));
     if (fs.existsSync(stalePath)) {
       try {
@@ -854,7 +882,7 @@ export function saveAvatar({ kind, id, mimeType = '', base64 }, opts = {}) {
 
   return {
     fileName,
-    mimeType: detected.mimeType,
+    mimeType: detectedMime,
     size: buf.length,
     filePath,
     card: updatedCard,
@@ -870,21 +898,121 @@ export function saveAvatar({ kind, id, mimeType = '', base64 }, opts = {}) {
  * @returns {string | null}
  */
 export function resolveAvatarPath(fileName, opts = {}) {
-  if (!isSafeAvatarFilename(fileName)) {
-    return null;
+  const paths = getPaths(opts);
+  return resolveWhitelistedImage(fileName, paths.avatarsDir, isSafeAvatarFilename);
+}
+
+function getCardBackupPrefix(kind, id) {
+  return `${kind}-${id}.`;
+}
+
+function pruneCardBackups(backupsDir, kind, id, maxBackups = MAX_CARD_BACKUPS) {
+  let names;
+  try {
+    names = fs.readdirSync(backupsDir);
+  } catch {
+    return;
+  }
+  const prefix = getCardBackupPrefix(kind, id);
+  const files = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.md')) continue;
+    const fullPath = assertPathInside(backupsDir, path.join(backupsDir, name));
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile()) {
+        files.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // Ignore concurrent removal
+    }
+  }
+  if (files.length <= maxBackups) return;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+  const toRemove = files.length - maxBackups;
+  for (let i = 0; i < toRemove; i += 1) {
+    try {
+      fs.unlinkSync(files[i].fullPath);
+    } catch {
+      // Ignore concurrent removal
+    }
+  }
+}
+
+/**
+ * Create an atomic timestamped backup snapshot of an existing card under `backups/cards/`.
+ * Returns `null` if the card does not exist. Automatically prunes oldest per-card snapshots
+ * beyond `MAX_CARD_BACKUPS`.
+ *
+ * @param {'character' | 'user'} kind
+ * @param {string} id
+ * @param {object} [opts]
+ * @returns {{ kind: string, id: string, fileName: string, filePath: string, bytes: number, createdAt: string } | null}
+ */
+export function backupCard(kind, id, opts = {}) {
+  assertValidKind(kind);
+  if (!isValidId(id)) {
+    throw new Error(`Invalid card id: ${String(id)}`);
+  }
+  const existing = getCard(kind, id, opts);
+  if (!existing) return null;
+
+  const paths = getPaths(opts);
+  ensureDirSync(paths.cardBackupsDir);
+  const createdAt = new Date().toISOString();
+  const stamp = createdAt.replace(/[:.]/g, '-');
+  const suffix = crypto.randomBytes(3).toString('hex');
+  const fileName = `${getCardBackupPrefix(kind, id)}${stamp}.${suffix}.md`;
+  const filePath = assertPathInside(paths.cardBackupsDir, path.join(paths.cardBackupsDir, fileName));
+  atomicWriteFileSync(filePath, existing.rawMarkdown);
+  pruneCardBackups(paths.cardBackupsDir, kind, id, MAX_CARD_BACKUPS);
+
+  return {
+    kind,
+    id,
+    fileName,
+    filePath,
+    bytes: Buffer.byteLength(existing.rawMarkdown, 'utf8'),
+    createdAt,
+  };
+}
+
+/**
+ * List saved backup snapshots for a card, sorted newest-first.
+ *
+ * @param {'character' | 'user'} kind
+ * @param {string} id
+ * @param {object} [opts]
+ * @returns {Array<{ fileName: string, filePath: string, size: number, mtimeMs: number }>}
+ */
+export function listCardBackups(kind, id, opts = {}) {
+  assertValidKind(kind);
+  if (!isValidId(id)) {
+    throw new Error(`Invalid card id: ${String(id)}`);
   }
   const paths = getPaths(opts);
+  let names;
   try {
-    const candidate = assertPathInside(paths.avatarsDir, path.join(paths.avatarsDir, fileName));
-    if (fs.existsSync(candidate) && fs.existsSync(paths.avatarsDir)) {
-      const realRoot = fs.realpathSync(paths.avatarsDir);
-      const realTarget = fs.realpathSync(candidate);
-      assertPathInside(realRoot, realTarget);
-    }
-    return candidate;
+    names = fs.readdirSync(paths.cardBackupsDir);
   } catch {
-    return null;
+    return [];
   }
+  const prefix = getCardBackupPrefix(kind, id);
+  const items = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.md')) continue;
+    const fullPath = assertPathInside(paths.cardBackupsDir, path.join(paths.cardBackupsDir, name));
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile()) {
+        items.push({ fileName: name, filePath: fullPath, size: stat.size, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // Ignore concurrent removal
+    }
+  }
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs || b.fileName.localeCompare(a.fileName));
+  return items;
 }
 
 function normalizeWorkspaceScopeMap(rawMap) {
@@ -1568,6 +1696,15 @@ function normalizeRuntime(conversationId, raw) {
       raw.lastDeliveryMode === 'plain' || raw.lastDeliveryMode === 'metadata'
         ? raw.lastDeliveryMode
         : '',
+    lastFullInjectStep:
+      Number.isInteger(Number(raw.lastFullInjectStep)) && Number(raw.lastFullInjectStep) >= -1
+        ? Number(raw.lastFullInjectStep)
+        : -1,
+    lastFullInjectVerified: Boolean(raw.lastFullInjectVerified),
+    dropRetryCount:
+      Number.isInteger(Number(raw.dropRetryCount)) && Number(raw.dropRetryCount) >= 0
+        ? Number(raw.dropRetryCount)
+        : 0,
     claimedDraftToken: typeof raw.claimedDraftToken === 'string' ? raw.claimedDraftToken : '',
     flashedMemoryIds: Array.isArray(raw.flashedMemoryIds)
       ? raw.flashedMemoryIds.map(String).filter(Boolean)

@@ -5,6 +5,16 @@ All notable changes to `agy-soul` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Two-Layer Live Injection Delivery Feedback (`core/delivery.mjs`, Soul Studio header + Composer Pill)**: Displays ground-truth injection status (`Vanilla`, `Pending`, `Injected · Verified`, `Not detected · Check settings`) in both the Studio header and composer pill/popover, auto-syncs via `/api/sync/status` `deliveryFingerprint` and bounded pill polling while transient (`pending_inject` / `pending_clear` / `injected_unverified`), and provides immediate timing-aware toasts/hints on every card, mode, pause, favorite, and draft action.
+- **Silent-Drop Transcript Verification & Bounded Auto-Retry (`hooks/inject.mjs`, `core/delivery.mjs`)**: Verifies `<agy_soul>` landing in `resolveTranscriptPath()` with a `lastFullInjectVerified` latch (failing open on multi-turn sessions when `lastFullInjectStep < 0`) and triggers one bounded metadata-free auto-retry (`reason = 'retry'`) if a host drop is detected.
+- **Chat-Native AI Card Creation & Refinement CLI (`scripts/card-cli.mjs`, `core/store.mjs`, `skills/soul/SKILL.md`, `plugin.json`)**: Adds a zero-dependency `scripts/card-cli.mjs` CLI (`get`, `save`, `backup`, `restore`, `list`, `bind`, `--avatar-file` with file/size pre-check, `--backup`) and `backups/cards/` snapshots so users can ask the Agent directly in Antigravity chat to create or refine free-form Markdown persona cards from an idea or image while keeping Soul Studio decoupled from chat orchestration.
+
+### Fixed
+- **macOS `2.36.0` Metadata Shield & Quiet Hook Execution (`core/host-compat.mjs`, `hooks.json`)**: Automatically shields `2.36.0` on `darwin` (where `hub-2.36.0` triggers `ScrubInternalFields` panics on non-empty `metadata`) while preserving Linux `2.36.x` inline badges, and invokes `PreInvocation` with `node --no-warnings=ExperimentalWarning` to eliminate Node 22 SQLite stderr log spam.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added

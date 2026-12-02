@@ -11,6 +11,7 @@ import {
   compileFullPrompt,
   estimateTokens,
 } from '../../core/compiler.mjs';
+import { computeDeliveryStatus } from '../../core/delivery.mjs';
 import {
   detectHostVersion,
   resolveHostCompat,
@@ -34,6 +35,7 @@ import {
   isSafeAvatarFilename,
   isValidId,
   normalizeWorkspacePath,
+  resolveTranscriptPath,
   safeConversationFilename,
 } from '../../core/paths.mjs';
 import { computeConfigHash, resolveEffectiveConfig } from '../../core/resolver.mjs';
@@ -253,6 +255,7 @@ export function createStudioController(opts = {}) {
   const serveDevPreload = Boolean(opts.serveDevPreload);
   const hostVersionOverride = opts.hostVersion;
   const allowMetadataOverride = opts.allowMetadata;
+  const platformOverride = typeof opts.platform === 'string' && opts.platform.trim() ? opts.platform.trim() : undefined;
   const appDataDirOverride = typeof opts.appDataDir === 'string' ? opts.appDataDir : '';
   const onSelfRestart = typeof opts.onSelfRestart === 'function' ? opts.onSelfRestart : null;
   let activePillBridge = opts.pillBridge ?? null;
@@ -339,6 +342,23 @@ export function createStudioController(opts = {}) {
     }
   }
 
+  function computeConversationDeliveryFingerprint(convId, runtime = null) {
+    if (!convId) return '';
+    try {
+      const paths = getPaths(storeOpts);
+      const rtFile = path.join(paths.runtimeDir, safeConversationFilename(convId));
+      const rtTag = statTag(rtFile);
+      let trTag = '';
+      if (runtime?.active && !runtime?.lastFullInjectVerified) {
+        const trPath = resolveTranscriptPath(convId, {}, env);
+        if (trPath) trTag = statTag(trPath);
+      }
+      return `${rtTag}|${trTag}`;
+    } catch {
+      return '';
+    }
+  }
+
   function syncExternalFingerprint() {
     const fp = computeExternalFingerprintRaw();
     if (!lastDiskFingerprint) {
@@ -397,6 +417,7 @@ export function createStudioController(opts = {}) {
   }
 
   function refreshHostEnvCache() {
+    const platOpts = platformOverride ? { platform: platformOverride } : {};
     try {
       if (typeof hostVersionOverride === 'string' && hostVersionOverride.trim()) {
         const compat = resolveHostCompat({
@@ -405,15 +426,16 @@ export function createStudioController(opts = {}) {
           opts: storeOpts,
           hostVersion: hostVersionOverride,
           allowMetadata: allowMetadataOverride,
+          ...platOpts,
         });
         if (compat.version) {
-          writeHostEnvCache(compat, storeOpts);
+          writeHostEnvCache(compat, { ...storeOpts, ...platOpts });
         }
         return compat;
       }
-      const detected = detectHostVersion({ env, appDataDir: appDataDirOverride });
+      const detected = detectHostVersion({ env, appDataDir: appDataDirOverride, ...platOpts });
       if (detected.version) {
-        writeHostEnvCache(detected, storeOpts);
+        writeHostEnvCache(detected, { ...storeOpts, ...platOpts });
       }
       return detected;
     } catch {
@@ -428,6 +450,7 @@ export function createStudioController(opts = {}) {
       opts: storeOpts,
       hostVersion: hostVersionOverride,
       allowMetadata: allowMetadataOverride,
+      ...(platformOverride ? { platform: platformOverride } : {}),
     });
     const configuredStyle =
       settings?.chatBadgeStyle === 'inline_badge' ? 'inline_badge' : 'native_collapsible';
@@ -677,6 +700,13 @@ export function createStudioController(opts = {}) {
 
     const pillStatus = getCurrentPillStatus(settings);
     const hostCompat = getHostCompat(settings);
+    const deliveryStatus = computeDeliveryStatus({
+      resolved,
+      runtime,
+      transcriptPath: convId ? resolveTranscriptPath(convId, {}, env) : '',
+      lang: settings.language,
+    });
+    const deliveryFingerprint = computeConversationDeliveryFingerprint(convId, runtime);
     const updateStatus = getCurrentUpdateStatus();
     const currentRevision = getStateRevision();
     let hasPendingIntent = false;
@@ -689,6 +719,7 @@ export function createStudioController(opts = {}) {
     return {
       ok: true,
       stateRevision: currentRevision,
+      deliveryFingerprint,
       conversationId: convId,
       workspacePath: effWorkspacePath,
       resolved: decoratedResolved,
@@ -700,6 +731,7 @@ export function createStudioController(opts = {}) {
       favorites: bindings.favorites,
       settings,
       hostCompat,
+      deliveryStatus,
       updateStatus,
       pillStatus,
       hasPendingIntent,
@@ -936,6 +968,7 @@ export function createStudioController(opts = {}) {
         return {
           ok: true,
           stateRevision: getStateRevision(),
+          deliveryFingerprint: computeConversationDeliveryFingerprint(convId, runtime),
           hasPendingIntent,
           hasPendingDraft,
         };

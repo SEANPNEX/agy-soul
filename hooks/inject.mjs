@@ -10,6 +10,7 @@ import {
   compileFullPrompt,
   compileReunionPrompt,
 } from '../core/compiler.mjs';
+import { verifyFullInjectionInTranscript } from '../core/delivery.mjs';
 import { resolveHostCompat } from '../core/host-compat.mjs';
 import { normalizeLanguage } from '../core/i18n.mjs';
 import {
@@ -17,7 +18,12 @@ import {
   findMemoryFlashback,
   isPendingReflectionEffective,
 } from '../core/memory.mjs';
-import { normalizeWorkspacePath, resolveAppDataDir, resolveConversationDbPath } from '../core/paths.mjs';
+import {
+  normalizeWorkspacePath,
+  resolveAppDataDir,
+  resolveConversationDbPath,
+  resolveTranscriptPath,
+} from '../core/paths.mjs';
 import { computeConfigHash, resolveEffectiveConfig } from '../core/resolver.mjs';
 import {
   isPendingDraftValid,
@@ -29,11 +35,14 @@ import {
 } from '../core/store.mjs';
 import { evaluateReunion } from '../core/temporal.mjs';
 
+export { verifyFullInjectionInTranscript };
+
 const CHECKPOINT_STEP_TYPE = 23;
 const SQLITE_TIMEOUT_MS = 50;
 const TRANSCRIPT_FULL_SCAN_MAX_BYTES = 1024 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const DEFAULT_MAX_RUNTIME_FILES = 200;
+const MAX_DROP_RETRIES = 1;
 
 /**
  * Phase 2 Soul Memory provider wired by default (`core/memory.mjs`).
@@ -520,7 +529,7 @@ export function runPreInvocation(payload, options = {}) {
       payload.cwd || firstWorkspacePath || runtime.workspacePath || '',
     );
 
-    // Host version compatibility shield (Antigravity 2.37.0 ScrubInternalFields panic protection)
+    // Host version compatibility shield (Antigravity 2.37.0 & macOS 2.36.0 ScrubInternalFields panic protection)
     const appDataDir =
       typeof options?.appDataDir === 'string' && options.appDataDir.trim()
         ? options.appDataDir.trim()
@@ -531,6 +540,7 @@ export function runPreInvocation(payload, options = {}) {
       opts: storeOpts,
       hostVersion: options?.hostVersion,
       allowMetadata: options?.allowMetadata,
+      ...(options?.platform ? { platform: options.platform } : {}),
     });
     const effectiveAllowMetadata = hostCompat.allowMetadata !== false;
 
@@ -671,15 +681,15 @@ export function runPreInvocation(payload, options = {}) {
       pruneRuntimeFiles(storeOpts, maxRuntimeFiles);
     };
 
-    const willUseMetadata = (badge) =>
+    const willUseMetadata = (badge, allowMeta = effectiveAllowMetadata) =>
       Boolean(
         settings.chatBadgeStyle === 'inline_badge' &&
-          effectiveAllowMetadata &&
+          allowMeta &&
           typeof badge === 'string' &&
           badge.trim(),
       );
 
-    const emitFull = (reason, resetFlashed) => {
+    const emitFull = (reason, resetFlashed, { forceSafeBadge = false } = {}) => {
       const prompt = compileFullPrompt(resolved, {
         now: nowDate,
         lastInteractionAt: runtime.lastInteractionAt,
@@ -696,7 +706,8 @@ export function runPreInvocation(payload, options = {}) {
         extra: { memoryIncluded },
         lang,
       });
-      const usedMetadata = willUseMetadata(badge);
+      const emitAllowMetadata = forceSafeBadge ? false : effectiveAllowMetadata;
+      const usedMetadata = willUseMetadata(badge, emitAllowMetadata);
       writeAndPrune({
         ...runtime,
         ...reflectionFields,
@@ -716,6 +727,9 @@ export function runPreInvocation(payload, options = {}) {
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
         lastDeliveryMode: usedMetadata ? 'metadata' : 'plain',
+        lastFullInjectStep: Number.isFinite(initialNumSteps) ? initialNumSteps : -1,
+        lastFullInjectVerified: false,
+        dropRetryCount: reason === 'retry' ? runtime.dropRetryCount + 1 : 0,
         claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: resetFlashed ? [] : runtime.flashedMemoryIds,
         updatedAt: nowIso,
@@ -723,8 +737,8 @@ export function runPreInvocation(payload, options = {}) {
       return buildHookOutput({
         systemMessage: prompt,
         badgeMarkdown: badge,
-        chatBadgeStyle: settings.chatBadgeStyle,
-        allowMetadata: effectiveAllowMetadata,
+        chatBadgeStyle: forceSafeBadge ? 'native_collapsible' : settings.chatBadgeStyle,
+        allowMetadata: emitAllowMetadata,
       });
     };
 
@@ -737,7 +751,7 @@ export function runPreInvocation(payload, options = {}) {
         reason: clearReason,
         lang,
       });
-      const usedMetadata = willUseMetadata(badge);
+      const usedMetadata = willUseMetadata(badge, effectiveAllowMetadata);
       writeAndPrune({
         ...runtime,
         ...reflectionFields,
@@ -757,6 +771,9 @@ export function runPreInvocation(payload, options = {}) {
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
         lastDeliveryMode: usedMetadata ? 'metadata' : 'plain',
+        lastFullInjectStep: -1,
+        lastFullInjectVerified: false,
+        dropRetryCount: 0,
         claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: [],
         updatedAt: nowIso,
@@ -851,6 +868,24 @@ export function runPreInvocation(payload, options = {}) {
         });
       }
       return {};
+    }
+
+    // Bounded silent-drop recovery: verify the last full injection actually landed in transcript.
+    let nextLastFullInjectVerified = runtime.lastFullInjectVerified;
+    if (!runtime.lastFullInjectVerified) {
+      const verifyTranscriptPath = resolveTranscriptPath(convId, payload, env);
+      const isMultiTurn =
+        (Number(runtime.userTurnCount) || 0) > 1 || (Number(runtime.lastStepCount) || 0) > 0;
+      const verifyStatus = verifyFullInjectionInTranscript(
+        verifyTranscriptPath,
+        runtime.lastFullInjectStep,
+        { isMultiTurn },
+      );
+      if (verifyStatus === 'found') {
+        nextLastFullInjectVerified = true;
+      } else if (verifyStatus === 'missing' && runtime.dropRetryCount < MAX_DROP_RETRIES) {
+        return emitFull('retry', false, { forceSafeBadge: true });
+      }
     }
 
     const nextTurnsSinceAnchor = runtime.turnsSinceAnchor + 1;
@@ -969,6 +1004,7 @@ export function runPreInvocation(payload, options = {}) {
         lastCompactMarker: effectiveCompactMarker,
         lastUserInput: nextLastUserInput,
         lastDeliveryMode: nextDeliveryMode,
+        lastFullInjectVerified: nextLastFullInjectVerified,
         claimedDraftToken: nextClaimedDraftToken,
         flashedMemoryIds: nextFlashedMemoryIds,
         updatedAt: nowIso,

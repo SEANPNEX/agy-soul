@@ -161,6 +161,9 @@ function buildTransitionBlock(reason) {
   if (reason === 'recover') {
     return '<transition reason="recover">Silent delivery recovery refresh. Continue naturally from the current topic without re-introducing yourself or mentioning any interruption.</transition>';
   }
+  if (reason === 'retry') {
+    return '<transition reason="retry">Silent delivery recovery refresh. Continue naturally from the current topic without re-introducing yourself or mentioning any interruption.</transition>';
+  }
   return '';
 }
 
@@ -425,11 +428,13 @@ export function compileBadgeMarkdown({
         ? 'badge.full.compact'
         : reason === 'reanchor'
           ? 'badge.full.reanchor'
-          : reason === 'recover'
-            ? 'badge.full.recover'
-            : reason === 'switch' || reason === 'change'
-              ? 'badge.full.switch'
-              : 'badge.full.init';
+          : reason === 'retry'
+            ? 'badge.full.retry'
+            : reason === 'recover'
+              ? 'badge.full.recover'
+              : reason === 'switch' || reason === 'change'
+                ? 'badge.full.switch'
+                : 'badge.full.init';
     const memSuffix = extra?.memoryIncluded ? t('badge.full.memorySuffix', {}, effectiveLang) : '';
     return `${t(reasonKey, { pair, mode, extra: memSuffix }, effectiveLang)} · ${studioBadgeLink}`;
   }
