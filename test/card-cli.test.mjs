@@ -243,6 +243,73 @@ describe('scripts/card-cli & card backup snapshots', () => {
       /exceeds maximum size/,
     );
     assert.equal(getCard('character', 'bigavatar', opts), null);
+
+    // Pre-check rejects invalid --bind or missing --conv before writing card or backup
+    await assert.rejects(
+      () =>
+        runCardCli(
+          [
+            'save',
+            '--kind',
+            'character',
+            '--name',
+            'BadBindCard',
+            '--bind',
+            'conversation',
+            '--data-dir',
+            tmpDir,
+          ],
+          { env: {} },
+        ),
+      /requires --conv/,
+    );
+    assert.equal(getCard('character', 'badbindcard', opts), null);
+
+    // Restore rejects bare backup filenames belonging to a different card
+    await runCardCli([
+      'save',
+      '--kind',
+      'character',
+      '--id',
+      'target-card',
+      '--name',
+      'Target',
+      '--body',
+      'Original target',
+      '--data-dir',
+      tmpDir,
+    ]);
+    await runCardCli([
+      'save',
+      '--kind',
+      'user',
+      '--id',
+      'other-user',
+      '--name',
+      'Other',
+      '--body',
+      'User content',
+      '--data-dir',
+      tmpDir,
+    ]);
+    const otherBackup = backupCard('user', 'other-user', opts);
+    assert.ok(otherBackup);
+    await assert.rejects(
+      () =>
+        runCardCli([
+          'restore',
+          '--kind',
+          'character',
+          '--id',
+          'target-card',
+          '--file',
+          otherBackup.fileName,
+          '--data-dir',
+          tmpDir,
+        ]),
+      /does not belong to character\/target-card/,
+    );
+    assert.match(getCard('character', 'target-card', opts).body, /Original target/);
   });
 
   it('prunes per-card backups beyond MAX_CARD_BACKUPS cleanly', async () => {

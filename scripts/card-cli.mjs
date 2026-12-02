@@ -143,7 +143,7 @@ function requireValidKindAndId(flags, commandName) {
   return { kind, id };
 }
 
-function resolveScopeLocation(scopeRaw, flags) {
+function resolveScopeLocation(scopeRaw, flags, env = process.env) {
   const scope =
     scopeRaw === 'global' || scopeRaw === 'workspace' || scopeRaw === 'conversation' ? scopeRaw : '';
   if (!scope) {
@@ -152,7 +152,7 @@ function resolveScopeLocation(scopeRaw, flags) {
   const conversationId =
     typeof flags.conv === 'string' && flags.conv.trim()
       ? flags.conv.trim()
-      : String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+      : String(env?.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const workspacePath =
     typeof flags.ws === 'string' && flags.ws.trim() ? flags.ws.trim() : process.cwd();
   if (scope === 'conversation' && !conversationId) {
@@ -161,7 +161,7 @@ function resolveScopeLocation(scopeRaw, flags) {
   return { scope, conversationId, workspacePath };
 }
 
-function resolveRestoreBackupPath(rawFile, opts) {
+function resolveRestoreBackupPath(rawFile, opts, { kind = '', id = '' } = {}) {
   const trimmed = String(rawFile || '').trim();
   if (!trimmed) {
     throw new Error('restore requires --file <backupNameOrPath>');
@@ -171,6 +171,10 @@ function resolveRestoreBackupPath(rawFile, opts) {
   if (isBareFilename) {
     if (trimmed.includes('..') || trimmed.includes('\0')) {
       throw new Error(`Invalid backup filename: ${trimmed}`);
+    }
+    const expectedPrefix = kind && id ? `${kind}-${id}.` : '';
+    if (expectedPrefix && (!trimmed.startsWith(expectedPrefix) || !trimmed.endsWith('.md'))) {
+      throw new Error(`Backup filename "${trimmed}" does not belong to ${kind}/${id}`);
     }
     const paths = getPaths(opts);
     targetPath = assertPathInside(paths.cardBackupsDir, path.join(paths.cardBackupsDir, trimmed));
@@ -199,10 +203,10 @@ function resolveRestoreBackupPath(rawFile, opts) {
  * Execute `card-cli.mjs` commands programmatically or from CLI.
  *
  * @param {string[]} argv
- * @param {{ readStdin?: () => Promise<string> }} [deps]
+ * @param {{ readStdin?: () => Promise<string>, env?: Record<string, string | undefined> }} [deps]
  * @returns {Promise<{ exitCode: number, stdout: string }>}
  */
-export async function runCardCli(argv, { readStdin = readStdinUtf8 } = {}) {
+export async function runCardCli(argv, { readStdin = readStdinUtf8, env = process.env } = {}) {
   const { command, flags } = parseCardCliArgs(argv);
   if (flags.help || !command || command === 'help') {
     return { exitCode: 0, stdout: HELP_TEXT };
@@ -262,7 +266,7 @@ export async function runCardCli(argv, { readStdin = readStdinUtf8 } = {}) {
 
   if (command === 'restore') {
     const { kind, id } = requireValidKindAndId(flags, 'restore');
-    const backupPath = resolveRestoreBackupPath(flags.file, opts);
+    const backupPath = resolveRestoreBackupPath(flags.file, opts, { kind, id });
     const rawMarkdown = fs.readFileSync(backupPath, 'utf8');
     const card = saveCard(
       kind,
@@ -314,6 +318,7 @@ export async function runCardCli(argv, { readStdin = readStdinUtf8 } = {}) {
     const { scope, conversationId, workspacePath } = resolveScopeLocation(
       flags.scope || (flags.conv ? 'conversation' : 'global'),
       flags,
+      env,
     );
     const patch = {};
     if (flags.char !== undefined) patch.characterId = parseTriStateValue(flags.char);
@@ -391,6 +396,12 @@ export async function runCardCli(argv, { readStdin = readStdinUtf8 } = {}) {
       }
     }
 
+    // Pre-validate --bind scope before mutating any card or backup state
+    let bindTarget = null;
+    if (typeof flags.bind === 'string' && flags.bind.trim()) {
+      bindTarget = resolveScopeLocation(flags.bind.trim(), flags, env);
+    }
+
     let backup = null;
     if (flags.backup && existing) {
       backup = backupCard(kind, existing.id, opts);
@@ -423,19 +434,18 @@ export async function runCardCli(argv, { readStdin = readStdinUtf8 } = {}) {
     }
 
     let bound = null;
-    if (typeof flags.bind === 'string' && flags.bind.trim()) {
-      const loc = resolveScopeLocation(flags.bind.trim(), flags);
+    if (bindTarget) {
       const field = kind === 'character' ? 'characterId' : 'userId';
       setBindingScope(
         {
-          scope: loc.scope,
-          conversationId: loc.conversationId,
-          workspacePath: loc.workspacePath,
+          scope: bindTarget.scope,
+          conversationId: bindTarget.conversationId,
+          workspacePath: bindTarget.workspacePath,
           patch: { [field]: card.id },
         },
         opts,
       );
-      bound = loc;
+      bound = bindTarget;
     }
 
     if (asJson) {
