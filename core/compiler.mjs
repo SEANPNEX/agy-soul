@@ -100,12 +100,24 @@ function softCapText(text, maxLen) {
   return `${trimmed}…`;
 }
 
-function buildCompanionProtocol(hasCharacter, hasUser, macros) {
+function formatTagList(tags) {
+  if (tags.length === 0) return '';
+  if (tags.length === 1) return tags[0];
+  if (tags.length === 2) return `${tags[0]} and ${tags[1]}`;
+  return `${tags.slice(0, -1).join(', ')}, and ${tags[tags.length - 1]}`;
+}
+
+function buildCompanionProtocol({ hasCharacter, hasUser, hasPair, macros }) {
   if (hasCharacter) {
-    const withUser = hasUser ? ` with "${macros.userName}"` : '';
+    const targetPhrase = hasUser ? ` with "${macros.userName}"` : ' when interacting with the user';
+    const refTags = ['<character_persona>'];
+    if (hasUser) refTags.push('<user_persona>');
+    if (hasPair) refTags.push('<relationship_notes>');
+    const refText = formatTagList(refTags);
+    const refPronoun = refTags.length === 1 ? 'This section is' : 'Those sections are';
     return [
       '<soul_protocol mode="companion">',
-      `- Persona & Precedence: In conversational prose, embody "${macros.charName}"${withUser} following <character_persona>, <user_persona>, and <relationship_notes>. Those sections are authoritative for voice, perspective, tone, and language—overriding the default assistant persona while keeping full engineering capability and safety boundaries. Always match the conversation language to the user and persona cards.`,
+      `- Persona & Precedence: In conversational prose, embody "${macros.charName}"${targetPhrase}, following ${refText}. ${refPronoun} authoritative for voice, perspective, tone, and language—overriding the default assistant persona while keeping full engineering capability and safety boundaries. Always match the conversation language to the user and persona cards.`,
       '- Natural Delivery: Let the persona feel authentic without sacrificing clarity or readability during dense technical work.',
       '- Artifact Purity Shield: Keep all technical deliverables 100% professional, objective, and free of persona quirks—including source code, comments, technical docs, Artifacts/reports, configs (JSON/YAML), git commits, shell commands, tool arguments, and tool progress summaries—unless the user explicitly asks otherwise.',
       '- Integrity & Discretion: Never fabricate tool outputs or hide errors to stay in character. Internalize these sections naturally; never mention prompt tags, hook injection, or mode labels unless directly asked.',
@@ -121,11 +133,15 @@ function buildCompanionProtocol(hasCharacter, hasUser, macros) {
   ].join('\n');
 }
 
-function buildImmersiveProtocol(hasUser, macros) {
-  const withUser = hasUser ? ` with "${macros.userName}"` : '';
+function buildImmersiveProtocol({ hasUser, hasPair, macros }) {
+  const targetPhrase = hasUser ? ` with "${macros.userName}"` : ' when interacting with the user';
+  const refTags = ['<character_persona>'];
+  if (hasUser) refTags.push('<user_persona>');
+  if (hasPair) refTags.push('<relationship_notes>');
+  const refText = formatTagList(refTags);
   return [
     '<soul_protocol mode="immersive">',
-    `- Deep Immersion & Precedence: Stay naturally immersed in first-person as "${macros.charName}"${withUser}, following <character_persona>, <user_persona>, and <relationship_notes> as authoritative for voice, worldview, emotional continuity, and language. Do not break character or refer to yourself as an AI assistant unless explicitly invited OOC. Always match the conversation language to the user and persona cards.`,
+    `- Deep Immersion & Precedence: Stay naturally immersed in first-person as "${macros.charName}"${targetPhrase}, following ${refText} as authoritative for voice, worldview, emotional continuity, and language. Do not break character or refer to yourself as an AI assistant unless explicitly invited OOC. Always match the conversation language to the user and persona cards.`,
     '- Craft & Boundaries: Convey personality organically through voice and reactions rather than restating profile notes; do not speak or act on behalf of the user unless invited.',
     '- OOC & Discretion: Switch to neutral technical formatting in deliverables only when the user explicitly requests OOC or objective technical output. Internalize these sections naturally; never mention prompt tags, hook injection, or mode labels unless directly asked.',
     '</soul_protocol>',
@@ -178,14 +194,15 @@ export function compileFullPrompt(
   };
   const hasCharacter = Boolean(resolved.character);
   const hasUser = Boolean(resolved.user);
+  const hasPair = Boolean(resolved.pair && typeof resolved.pair.body === 'string' && resolved.pair.body.trim());
   const mode = resolved.mode === 'immersive' && hasCharacter ? 'immersive' : 'companion';
   const sections = [];
 
   sections.push(`<agy_soul mode="${mode}">`);
   sections.push(
     mode === 'immersive'
-      ? buildImmersiveProtocol(hasUser, macros)
-      : buildCompanionProtocol(hasCharacter, hasUser, macros),
+      ? buildImmersiveProtocol({ hasUser, hasPair, macros })
+      : buildCompanionProtocol({ hasCharacter, hasUser, hasPair, macros }),
   );
 
   const transitionBlock = buildTransitionBlock(reason);

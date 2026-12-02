@@ -55,8 +55,8 @@ describe('core/compiler & core/i18n', () => {
       applyMacros('Hi {{user}}, I am {{char}} ({{ CHAR }} / {{ User }})', { charName: '露娜', userName: '旅人' }),
       'Hi 旅人, I am 露娜 (露娜 / 旅人)',
     );
-    assert.equal(applyMacros('{{char}} -> {{user}}'), 'Assistant -> You');
-    assert.equal(applyMacros('{{char}} -> {{user}}', { lang: 'zh-CN' }), '助手 -> 你');
+    assert.equal(applyMacros('{{char}} -> {{user}}'), 'Assistant -> the user');
+    assert.equal(applyMacros('{{char}} -> {{user}}', { lang: 'zh-CN' }), '助手 -> 用户');
     // Immune to regex `$&` / `$$` replacement traps
     assert.equal(applyMacros('Hello {{char}} & {{user}}', { charName: '$&$$1', userName: '$`' }), 'Hello $&$$1 & $`');
   });
@@ -130,22 +130,26 @@ describe('core/compiler & core/i18n', () => {
     });
     assert.ok(recoverPrompt.includes('<transition reason="recover">'));
 
-    // XML attribute escaping & character-only (no awkward "with You")
+    // XML attribute escaping & character-only (no dangling user/relationship tags, unambiguous {{user}} fallback)
     const specialCharOnly = {
       active: true,
       paused: false,
       mode: 'companion',
       character: {
         id: 'quoted',
-        name: 'Luna "Architect" <V2>',
+        name: 'Partner "Architect" <V2>',
         tagline: 'Sharp & calm',
-        body: 'Hello.',
+        body: 'Greets {{user}} warmly.',
       },
       user: null,
       pair: null,
     };
     const escapedPrompt = compileFullPrompt(specialCharOnly, { temporalAwareness: false });
-    assert.ok(escapedPrompt.includes('<character_persona name="Luna &quot;Architect&quot; &lt;V2&gt;">'));
+    assert.ok(escapedPrompt.includes('<character_persona name="Partner &quot;Architect&quot; &lt;V2&gt;">'));
+    assert.ok(escapedPrompt.includes('when interacting with the user, following <character_persona>. This section is'));
+    assert.ok(escapedPrompt.includes('Greets the user warmly.'));
+    assert.equal(escapedPrompt.includes('<user_persona>'), false);
+    assert.equal(escapedPrompt.includes('<relationship_notes>'), false);
     assert.equal(escapedPrompt.includes('with "You"'), false);
 
     // Without temporalAwareness -> no <context_time>
