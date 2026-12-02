@@ -92,7 +92,7 @@ describe('core/compiler & core/i18n', () => {
     assert.equal(prompt.includes('{{char}}'), false);
     assert.equal(prompt.includes('{{user}}'), false);
     assert.ok(prompt.includes('<soul_memory>\n记住搭档喜欢零依赖架构。\n</soul_memory>'));
-    assert.ok(prompt.includes('<context_time>当前本地时间：周日 01:35（深夜）'));
+    assert.ok(prompt.includes('<context_time>Local time: 2026-11-29 Sun 01:35 (late night)'));
 
     // Without temporalAwareness -> no <context_time>
     const noTime = compileFullPrompt(SAMPLE_COMPANION_RESOLVED, { temporalAwareness: false });
